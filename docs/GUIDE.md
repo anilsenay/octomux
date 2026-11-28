@@ -122,6 +122,9 @@ chat or its real terminal, new sessions and changes.
 1. Settings → Mobile → **Show Code**. This turns phone connections on: the daemon listens on port 47821 (TLS) on
    your network.
 2. In the iPhone app scan the code, check that it shows the same four emoji as the Mac, and pair.
+3. Back on the Mac, Settings → Mobile asks whether that phone may connect (it comes to the front if Settings is
+   closed): **Allow** it if it is your phone and shows the same emoji. Holding the code alone isn't enough, so a code
+   seen on a shared screen can't be used by someone else.
 
 The phone reaches the Mac directly: on the same Wi-Fi, or anywhere when both are on the same VPN (Tailscale's
 address is in the code too). The code works once, for 10 minutes; the phone accepts no other certificate than

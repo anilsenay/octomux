@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Paths.exportVariant()
+        MobilePairPrompt.install()
         guard GhosttyRuntime.shared.start() else {
             let alert = NSAlert()
             alert.messageText = "Terminal engine failed to start"

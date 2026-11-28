@@ -218,6 +218,9 @@ final class DaemonClient {
                 }
             case "notifications_changed":
                 DispatchQueue.main.async { self.onNotificationsChanged?() }
+            case "mobile":
+                // A phone asks to pair (or paired, or went): Settings → Mobile, and a heads-up when it isn't open.
+                DispatchQueue.main.async { NotificationCenter.default.post(name: .octomuxMobileChanged, object: self) }
             case "task.start_requested":
                 if let d = data as? [String: Any] { DispatchQueue.main.async { self.onTaskStart?(d) } }
             default: break

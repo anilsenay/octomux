@@ -274,16 +274,17 @@ extension MobileConnection {
                 c.close()
                 lastError = error
                 // The Mac said no (an expired code, an unknown device): other addresses would say the same.
-                if let m = error as? MobileError, m.message.contains("not paired") || m.message.contains("not valid") || m.message.contains("certificate") { throw m }
+                if let m = error as? MobileError, ["not paired", "not valid", "certificate", "didn't allow"].contains(where: m.message.contains) { throw m }
             }
         }
         throw lastError
     }
 
-    /// Pairs with the Mac in a scanned code. Returns what to keep.
+    /// Pairs with the Mac in a scanned code; the Mac asks you to allow the phone first (up to two minutes).
+    /// Returns what to keep.
     public static func pair(_ link: PairingLink, deviceName: String) async throws -> (MobileConnection, PairedHost) {
         let (c, w) = try await connect(fingerprint: link.fp, addresses: link.addrs, port: link.port) { c in
-            try welcome(try await c.call("pair", ["token": link.token, "name": deviceName], timeout: 6))
+            try welcome(try await c.call("pair", ["token": link.token, "name": deviceName], timeout: 130))
         }
         guard let secret = w.secret, let key = w.pushKey else { c.close(); throw MobileError("the Mac sent no credentials") }
         let host = PairedHost(name: link.name, fingerprint: link.fp, addresses: link.addrs, port: link.port, deviceId: w.deviceId, secret: secret, pushKey: key)

@@ -102,6 +102,18 @@ struct Pairing {
     expires: u64,
 }
 
+/// A phone that used the code and waits for you to allow it on the Mac.
+struct Approval {
+    id: String,
+    name: String,
+    ip: String,
+    at: u64,
+    decision: Option<bool>,
+}
+
+/// How long a phone waits for the Mac's answer.
+const APPROVAL_TTL: u64 = 120;
+
 struct Identity {
     cert: Vec<u8>,
     key: Vec<u8>,
@@ -131,6 +143,7 @@ pub struct Mobile {
     cfg: Mutex<Option<Config>>,
     devices: Mutex<Option<Vec<Device>>>,
     pairing: Mutex<Option<Pairing>>,
+    approval: Mutex<Option<Approval>>,
     identity: Mutex<Option<Arc<Identity>>>,
     running: Mutex<Option<Running>>,
     conns: Mutex<HashMap<u64, Conn>>,
@@ -416,6 +429,15 @@ impl Daemon {
                 self.emit("mobile", json!({}));
                 Ok(self.mobile_status())
             }
+            // You allow (or turn away) the phone that used the code.
+            "mobile.pair_decide" => {
+                let allow = p.get("allow").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(a) = self.mobile.approval.lock().unwrap().as_mut().filter(|a| a.decision.is_none()) {
+                    a.decision = Some(allow);
+                }
+                self.emit("mobile", json!({}));
+                Ok(self.mobile_status())
+            }
             "mobile.pair_cancel" => {
                 *self.mobile.pairing.lock().unwrap() = None;
                 self.emit("mobile", json!({}));
@@ -472,7 +494,13 @@ impl Daemon {
                 json!({ "url": url, "emoji": pairing_emoji(&fp, &p.token), "expires_at": p.expires })
             })
         };
+        let request = {
+            let g = self.mobile.approval.lock().unwrap();
+            g.as_ref().filter(|a| a.decision.is_none() && a.at + APPROVAL_TTL > util::now_secs())
+                .map(|a| json!({ "name": a.name, "ip": a.ip, "at": a.at, "emoji": a.id.split(':').nth(1).map(|e| e.split(',').collect::<Vec<_>>()) }))
+        };
         json!({
+            "request": request,
             "enabled": cfg.enabled, "listening": running.is_some(), "port": running.unwrap_or(cfg.port), "fingerprint": fp,
             "name": name, "addresses": addrs, "devices": devices, "pairing": pairing, "push_url": cfg.push_url,
             "notify_needs_input": cfg.notify_needs_input, "notify_done": cfg.notify_done, "notify_error": cfg.notify_error,
@@ -569,7 +597,8 @@ impl Daemon {
         let overloaded = Arc::new(AtomicBool::new(false));
         let conn_id = self.mobile.next_conn.fetch_add(1, Ordering::SeqCst);
         let mut session = PhoneConn { d: self.clone(), conn_id, device: None, tx: tx.clone(), streams: HashMap::new(),
-            next_stream: Arc::new(AtomicU32::new(1)), peer: peer.ip(), overloaded: overloaded.clone(), subscribed: false };
+            next_stream: Arc::new(AtomicU32::new(1)), peer: peer.ip(), overloaded: overloaded.clone(), subscribed: false,
+            pending: None, pending_req: None };
         let mut last_rx = Instant::now();
         let mut last_ping = Instant::now();
         let r = (|| -> Result<()> {
@@ -581,10 +610,12 @@ impl Daemon {
                             ws.send(tungstenite::Message::Text(reply))?;
                         }
                         // Before signing in, one try per connection: anything but a good `pair` / `auth` ends it.
-                        if session.device.is_none() {
+                        if session.device.is_none() && session.pending.is_none() {
                             return Ok(());
                         }
-                        uncount(self, &counted);
+                        if session.device.is_some() {
+                            uncount(self, &counted);
+                        }
                     }
                     Ok(tungstenite::Message::Binary(b)) => {
                         if session.device.is_none() {
@@ -598,7 +629,18 @@ impl Daemon {
                     Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
                     Err(e) => return Err(e.into()),
                 }
-                if session.device.is_none() && started.elapsed() > AUTH_DEADLINE {
+                if session.pending.is_some() {
+                    if let Some(reply) = session.poll_pending() {
+                        ws.send(tungstenite::Message::Text(reply))?;
+                        if session.device.is_none() {
+                            return Ok(());
+                        }
+                        uncount(self, &counted);
+                    }
+                }
+                // A pairing waiting for you on the Mac gets its two minutes; anything else must sign in at once.
+                let deadline = if session.pending.is_some() { Duration::from_secs(APPROVAL_TTL + 5) } else { AUTH_DEADLINE };
+                if session.device.is_none() && started.elapsed() > deadline {
                     bail!("no auth");
                 }
                 if overloaded.load(Ordering::SeqCst) {
@@ -775,6 +817,9 @@ struct PhoneConn {
     /// Set when the outgoing queue filled up: the connection is closed.
     overloaded: Arc<AtomicBool>,
     subscribed: bool,
+    /// A pairing waiting for the Mac's answer: (approval id, phone name), and the request's id to reply to.
+    pending: Option<(String, String)>,
+    pending_req: Option<Value>,
 }
 
 /// Queues a message for the phone. False when the connection is gone or the phone stopped reading (then marked
@@ -807,6 +852,11 @@ impl PhoneConn {
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let params = req.get("params").cloned().unwrap_or(json!({}));
         let r = if self.device.is_none() { self.unauthenticated(&method, &params) } else { self.call(&method, &params) };
+        if self.pending.is_some() && self.pending_req.is_none() {
+            // Answered once the Mac decides (poll_pending).
+            self.pending_req = Some(id);
+            return None;
+        }
         Some(match r {
             Ok(v) => json!({ "id": id, "result": v }).to_string(),
             Err(e) => json!({ "id": id, "error": format!("{e:#}") }).to_string(),
@@ -848,19 +898,16 @@ impl PhoneConn {
                     self.d.failed_attempt(self.peer, "pair");
                     bail!("this pairing code is not valid any more: show a new one on the Mac");
                 }
-                let secret = b64url(&random_bytes(32));
-                let push_key = b64(&random_bytes(32));
+                // Holding the code isn't enough (it may have been seen on a shared screen): the Mac asks you.
                 let name = { let n: String = s("name").chars().filter(|c| !c.is_control()).take(60).collect(); if n.trim().is_empty() { "iPhone".to_string() } else { n } };
-                let dev = Device { id: util::short_id(), name: name.clone(), secret_hash: sha256_hex(secret.as_bytes()), push_key: push_key.clone(),
-                    apns_token: None, apns_env: None, paired_at: util::now_secs(), last_seen: util::now_secs() };
-                let id = dev.id.clone();
-                self.d.with_devices(|l| l.push(dev), true);
-                self.d.audit(&format!("paired {id} ({name}) from {}", self.peer));
-                self.register(&id);
-                let mut w = self.welcome(&id);
-                w["secret"] = json!(secret);
-                w["push_key"] = json!(push_key);
-                Ok(w)
+                let fp = self.d.mobile_identity().map(|i| i.fingerprint.clone()).unwrap_or_default();
+                let emoji = pairing_emoji(&fp, &token).join(",");
+                let id = format!("{}:{emoji}", util::short_id());
+                *self.d.mobile.approval.lock().unwrap() = Some(Approval { id: id.clone(), name: name.clone(), ip: self.peer.to_string(), at: util::now_secs(), decision: None });
+                self.pending = Some((id, name));
+                self.d.audit(&format!("pairing request from {}", self.peer));
+                self.d.emit("mobile", json!({}));
+                Ok(Value::Null)
             }
             "auth" => {
                 let (id, secret) = (s("device_id"), s("secret"));
@@ -881,6 +928,50 @@ impl PhoneConn {
                 bail!("not paired")
             }
         }
+    }
+
+    /// The Mac's answer to a pairing request, once there is one: the reply to send (with the new credentials, or the
+    /// refusal).
+    fn poll_pending(&mut self) -> Option<String> {
+        let (id, name) = self.pending.clone()?;
+        let decision = {
+            let mut g = self.d.mobile.approval.lock().unwrap();
+            match g.as_ref() {
+                Some(a) if a.id == id => match a.decision {
+                    Some(d) => { *g = None; Some(d) }
+                    None if a.at + APPROVAL_TTL <= util::now_secs() => { *g = None; Some(false) }
+                    None => None,
+                },
+                _ => Some(false), // replaced by another request, or cancelled
+            }
+        }?;
+        self.pending = None;
+        let req = self.pending_req.take().unwrap_or(json!(0));
+        if !decision {
+            self.d.audit(&format!("pairing refused for {name} from {}", self.peer));
+            self.d.emit("mobile", json!({}));
+            return Some(json!({ "id": req, "error": "Your Mac didn't allow this phone." }).to_string());
+        }
+        Some(match self.complete_pairing(&name) {
+            Ok(v) => json!({ "id": req, "result": v }).to_string(),
+            Err(e) => json!({ "id": req, "error": format!("{e:#}") }).to_string(),
+        })
+    }
+
+    /// You allowed the phone: its device record, and what it keeps (secret, push key).
+    fn complete_pairing(&mut self, name: &str) -> Result<Value> {
+        let secret = b64url(&random_bytes(32));
+        let push_key = b64(&random_bytes(32));
+        let dev = Device { id: util::short_id(), name: name.to_string(), secret_hash: sha256_hex(secret.as_bytes()), push_key: push_key.clone(),
+            apns_token: None, apns_env: None, paired_at: util::now_secs(), last_seen: util::now_secs() };
+        let id = dev.id.clone();
+        self.d.with_devices(|l| l.push(dev), true);
+        self.d.audit(&format!("paired {id} ({name}) from {}", self.peer));
+        self.register(&id);
+        let mut w = self.welcome(&id);
+        w["secret"] = json!(secret);
+        w["push_key"] = json!(push_key);
+        Ok(w)
     }
 
     fn call(&mut self, method: &str, p: &Value) -> Result<Value> {

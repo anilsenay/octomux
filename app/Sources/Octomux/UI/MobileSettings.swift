@@ -14,6 +14,8 @@ struct MobileSettings: View {
 
     private var enabled: Bool { status["enabled"] as? Bool ?? false }
     private var pairing: [String: Any]? { status["pairing"] as? [String: Any] }
+    /// A phone that used the code and waits for you to allow it.
+    private var request: [String: Any]? { status["request"] as? [String: Any] }
     private var devices: [[String: Any]] { status["devices"] as? [[String: Any]] ?? [] }
 
     var body: some View {
@@ -24,8 +26,22 @@ struct MobileSettings: View {
                 }
             }
 
-            SettingsGroup("Pair a phone", desc: "Open Octomux on your iPhone and scan this code. It works once, for 10 minutes.") {
-                if let p = pairing, let url = p["url"] as? String {
+            SettingsGroup("Pair a phone", desc: "Open Octomux on your iPhone and scan this code. It works once, for 10 minutes, and you allow the phone here before it connects.") {
+                if let r = request {
+                    HStack(alignment: .center, spacing: 14) {
+                        Image(systemName: "iphone").font(.system(size: T.k * 26)).foregroundStyle(T.accent).frame(width: 30)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("“\(r["name"] as? String ?? "iPhone")” wants to connect").font(.system(size: T.k * 13, weight: .semibold))
+                            Text("From \(r["ip"] as? String ?? "?"). Allow it only if it is your phone and it shows \((r["emoji"] as? [String] ?? []).joined(separator: " ")).")
+                                .font(.system(size: T.k * 12)).foregroundStyle(T.text2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Button("Deny") { call("mobile.pair_decide", ["allow": false]) }.buttonStyle(SecondaryButtonStyle())
+                        Button("Allow") { call("mobile.pair_decide", ["allow": true]) }.buttonStyle(PrimaryButtonStyle())
+                    }
+                    .padding(.vertical, 6)
+                    .accessibilityIdentifier("mobile.request")
+                } else if let p = pairing, let url = p["url"] as? String {
                     HStack(alignment: .top, spacing: 20) {
                         QRCode(text: url).frame(width: 168, height: 168)
                             .padding(10).background(RoundedRectangle(cornerRadius: 10).fill(.white))
@@ -94,7 +110,7 @@ struct MobileSettings: View {
         .onReceive(tick) { d in
             now = d
             // Pairing finishes on the phone; follow it while the code shows (or a phone is connected).
-            if pairing != nil || Int(d.timeIntervalSince1970) % 5 == 0 { refresh() }
+            if pairing != nil || request != nil || Int(d.timeIntervalSince1970) % 5 == 0 { refresh() }
         }
     }
 
@@ -167,5 +183,30 @@ struct QRCode: View {
         let img = NSImage(size: rep.size)
         img.addRepresentation(rep)
         return img
+    }
+}
+
+extension Notification.Name {
+    /// The daemon's phone state changed (a pairing request, a phone paired or revoked). object: the DaemonClient.
+    static let octomuxMobileChanged = Notification.Name("octomux.mobileChanged")
+}
+
+/// A phone asking to pair while Settings → Mobile isn't on screen: bring it up, so the request is seen.
+enum MobilePairPrompt {
+    nonisolated(unsafe) private static var token: Any?
+
+    static func install() {
+        guard token == nil else { return }
+        token = NotificationCenter.default.addObserver(forName: .octomuxMobileChanged, object: nil, queue: .main) { n in
+            guard let c = n.object as? DaemonClient, c === AppModel.shared.client else { return }
+            c.call("mobile.status") { r in
+                guard case .success(let v) = r, (v as? [String: Any])?["request"] is [String: Any] else { return }
+                DispatchQueue.main.async {
+                    if SettingsWindow.window?.isVisible == true && SettingsWindow.selection.section == .mobile { return }
+                    SettingsWindow.show(section: .mobile)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            }
+        }
     }
 }
