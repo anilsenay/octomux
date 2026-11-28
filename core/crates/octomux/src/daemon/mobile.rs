@@ -31,6 +31,8 @@ pub const PROTOCOL: u32 = 1;
 const DEFAULT_PORT: u16 = 47821;
 /// A pairing code works once, for this long.
 const PAIRING_TTL: u64 = 600;
+/// Phone connections at once (each a thread; a phone uses one).
+const MAX_CONNECTIONS: u32 = 32;
 const CAPABILITIES: &[&str] = &["chat", "terminal", "approve", "git", "new_session", "push"];
 /// Same table as OctomuxKit's `PairingCode.table`: both screens show the same four.
 const EMOJI: [&str; 32] = ["🐙", "🌊", "🐚", "⚓", "🦀", "🐠", "🐳", "🦑", "🌙", "⭐", "🔥", "🍀", "🍋", "🍉", "🍒", "🌵",
@@ -325,16 +327,24 @@ impl Daemon {
         *running = Some(Running { port, stop: stop.clone() });
         eprintln!("[mobile] listening on port {port}");
         let d = self.clone();
+        let open = Arc::new(AtomicU32::new(0));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                let (d, tls) = (d.clone(), tls.clone());
+                // One thread per connection: cap them, so a flood on the network can't use up the daemon.
+                if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    continue;
+                }
+                open.fetch_add(1, Ordering::SeqCst);
+                let (d, tls, open) = (d.clone(), tls.clone(), open.clone());
                 std::thread::spawn(move || {
                     let peer = stream.peer_addr().ok();
-                    if let Err(e) = d.serve_phone(stream, tls) {
+                    let r = d.serve_phone(stream, tls);
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    if let Err(e) = r {
                         if std::env::var_os("OCTOMUX_TRACE_MOBILE").is_some() {
                             eprintln!("[mobile] {peer:?}: {e:#}");
                         }

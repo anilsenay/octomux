@@ -6,6 +6,7 @@ import OctomuxKit
 //   octomux-phone call host.json <method> ['{"json":"params"}']
 //   octomux-phone watch host.json <seconds>                 (subscribe and print events)
 //   octomux-phone term host.json <session-id> <seconds> ['text to type']
+//   octomux-phone open-push <push key> payload.json      (a notification as the phone's extension opens it)
 
 func fail(_ s: String) -> Never { FileHandle.standardError.write(Data((s + "\n").utf8)); exit(1) }
 func json(_ v: Any) -> String {
@@ -61,6 +62,12 @@ Task {
             try await Task.sleep(nanoseconds: UInt64((Double(a[4]) ?? 2) * 1e9))
             print("received", bytes.summary)
             c.close()
+        case "open-push":
+            // octomux-phone open-push <push key base64> <payload.json from mobile.push_preview>
+            guard a.count >= 4, let key = Data(base64Encoded: a[2]), let d = FileManager.default.contents(atPath: a[3]),
+                  let o = try JSONSerialization.jsonObject(with: d) as? [String: Any], let e = o["e"] as? String else { fail("usage: open-push <key> <payload.json>") }
+            guard let n = PushCrypto.open(e, key: key) else { fail("can't open it") }
+            print("title:", n.title, "| body:", n.body, "| session:", n.sessionId, "| kind:", n.kind)
         default: fail("unknown command \(a[1])")
         }
     } catch { fail("error: \(error.localizedDescription)") }
