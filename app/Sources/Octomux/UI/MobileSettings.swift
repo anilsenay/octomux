@@ -32,14 +32,15 @@ struct MobileSettings: View {
                         Image(systemName: "iphone").font(.system(size: T.k * 26)).foregroundStyle(T.accent).frame(width: 30)
                         VStack(alignment: .leading, spacing: 4) {
                             Text("“\(r["name"] as? String ?? "iPhone")” wants to connect").font(.system(size: T.k * 13, weight: .semibold))
-                            Text("From \(r["ip"] as? String ?? "?"). Allow it only if it is your phone and it shows \((r["emoji"] as? [String] ?? []).joined(separator: " ")).")
+                            Text("From \(r["ip"] as? String ?? "?"). Allow it only if it is your phone and it shows:")
                                 .font(.system(size: T.k * 12)).foregroundStyle(T.text2).fixedSize(horizontal: false, vertical: true)
+                            Text((r["emoji"] as? [String] ?? []).joined(separator: " ")).font(.system(size: 22))
                         }
                         Spacer()
                         Button("Deny") { call("mobile.pair_decide", ["allow": false]) }.buttonStyle(SecondaryButtonStyle())
                         Button("Allow") { call("mobile.pair_decide", ["allow": true]) }.buttonStyle(PrimaryButtonStyle())
                     }
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 14).padding(.vertical, 11)
                     .accessibilityIdentifier("mobile.request")
                 } else if let p = pairing, let url = p["url"] as? String {
                     HStack(alignment: .top, spacing: 20) {
@@ -60,7 +61,7 @@ struct MobileSettings: View {
                         }
                         Spacer()
                     }
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 14).padding(.vertical, 11)
                 } else {
                     SettingRow("New pairing code", desc: "Turns phone connections on if they are off.") {
                         Button("Show Code") { call("mobile.pair_start") }.buttonStyle(PrimaryButtonStyle())
@@ -70,7 +71,9 @@ struct MobileSettings: View {
 
             SettingsGroup("Paired phones") {
                 if devices.isEmpty {
-                    Text("No phone yet.").font(.system(size: T.k * 12)).foregroundStyle(T.text3).padding(.vertical, 6)
+                    Text("No phone yet.").font(.system(size: T.k * 12)).foregroundStyle(T.text3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14).padding(.vertical, 11).frame(minHeight: 46)
                 }
                 ForEach(devices.indices, id: \.self) { i in
                     let d = devices[i]
@@ -89,7 +92,8 @@ struct MobileSettings: View {
                         Spacer()
                         Button("Revoke") { call("mobile.revoke", ["id": d["id"] as? String ?? ""]) }.buttonStyle(SecondaryButtonStyle())
                     }
-                    .padding(.vertical, 4)
+                    // As every settings row (SettingRow): inset from the card's edges.
+                    .padding(.horizontal, 14).padding(.vertical, 11).frame(minHeight: 46)
                 }
             }
 
