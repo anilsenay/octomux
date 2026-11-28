@@ -546,9 +546,16 @@ impl Daemon {
         }
         let (n, url, stale) = (n.clone(), cfg.push_url.clone(), self.mobile.stale_tokens.clone());
         std::thread::spawn(move || {
+            // The agent's line for the call can land in its transcript a few seconds after its status says it
+            // waits (Claude writes a question's call late): look again for a while before sending without it.
             let prompt = transcript.and_then(|p| {
-                std::thread::sleep(Duration::from_millis(300)); // the transcript line can trail the status by a moment
-                pending_prompt(&p)
+                for _ in 0..14 {
+                    std::thread::sleep(Duration::from_millis(300));
+                    if let Some(found) = pending_prompt(&p) {
+                        return Some(found);
+                    }
+                }
+                None
             });
             let body = phone_notification(&n, prompt.as_ref());
             let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build();
