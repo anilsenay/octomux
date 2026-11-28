@@ -114,6 +114,25 @@ SSH hosts share one connection per host (OpenSSH `ControlMaster`, socket in `/tm
 10 minutes after last use) unless your ssh options set `ControlMaster` / `ControlPath` themselves. Custom
 command hosts take any prefix that reaches the other side, e.g. `docker exec -i <container>`.
 
+## iPhone
+
+Octomux for iPhone (in development) is a remote control for this Mac: which agent needs you, answering it, its
+chat or its real terminal, new sessions and changes.
+
+1. Settings → Mobile → **Show Code**. This turns phone connections on: the daemon listens on port 47821 (TLS) on
+   your network.
+2. In the iPhone app scan the code, check that it shows the same four emoji as the Mac, and pair.
+
+The phone reaches the Mac directly: on the same Wi-Fi, or anywhere when both are on the same VPN (Tailscale's
+address is in the code too). The code works once, for 10 minutes; the phone accepts no other certificate than
+the one in it. **Revoke** cuts a phone off at once. Phones see your workspaces, sessions, transcripts and the
+uncommitted changes of a session's folder, can type into sessions and start new ones; profiles go out without
+their command, arguments or environment. Notifications (needs input, finished, error) are sealed for the phone
+before they leave the Mac; the push service only passes them on to Apple. Pairings and failed attempts are logged
+in `mobile/audit.log` in the data folder.
+
+The phone draws a terminal at the session's own size and never resizes it; your Mac's pane stays as it is.
+
 ## Appearance
 
 Settings → Appearance → Interface size makes the window's text and rows 90–120% (this Mac; terminal text has

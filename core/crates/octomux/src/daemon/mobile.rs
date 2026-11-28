@@ -126,6 +126,8 @@ pub struct Mobile {
     conns: Mutex<HashMap<u64, Conn>>,
     next_conn: AtomicU64,
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    /// Device tokens the push service said are gone (the app was deleted): dropped at the next notification.
+    stale_tokens: Arc<Mutex<Vec<String>>>,
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {
@@ -472,6 +474,10 @@ impl Daemon {
         if !wanted || cfg.push_url.is_empty() {
             return;
         }
+        let stale: Vec<String> = std::mem::take(&mut *self.mobile.stale_tokens.lock().unwrap());
+        if !stale.is_empty() {
+            self.with_devices(|l| for d in l.iter_mut() { if d.apns_token.as_ref().is_some_and(|t| stale.contains(t)) { d.apns_token = None } }, true);
+        }
         let watching: Vec<String> = self.mobile.conns.lock().unwrap().values()
             .filter(|c| c.viewing.as_deref() == Some(n.session_id.as_str())).map(|c| c.device_id.clone()).collect();
         let targets: Vec<Device> = self.with_devices(|l| l.iter().filter(|d| d.apns_token.is_some() && !watching.contains(&d.id)).cloned().collect(), false);
@@ -480,11 +486,12 @@ impl Daemon {
             let body = json!({ "token": dev.apns_token, "env": dev.apns_env.clone().unwrap_or_else(|| "production".into()),
                 "payload": payload, "collapse_id": n.session_id });
             let url = cfg.push_url.clone();
-            std::thread::spawn(move || {
-                let r = ureq::post(&url).timeout(Duration::from_secs(10)).send_json(body);
-                if let Err(e) = r {
-                    eprintln!("[mobile] push failed: {e}");
-                }
+            let stale = self.mobile.stale_tokens.clone();
+            let token = dev.apns_token.clone().unwrap_or_default();
+            std::thread::spawn(move || match ureq::post(&url).timeout(Duration::from_secs(10)).send_json(body) {
+                Ok(_) => {}
+                Err(ureq::Error::Status(410, _)) => stale.lock().unwrap().push(token),
+                Err(e) => eprintln!("[mobile] push failed: {e}"),
             });
         }
     }
@@ -873,8 +880,13 @@ impl PhoneConn {
                 let id = req("id")?;
                 let sess = d.session_copy(&id)?;
                 let Some(path) = d.transcript_for(&sess) else { return Ok(json!({ "path": null })) };
-                let offset = p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut offset = p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
                 let max = p.get("max").and_then(|v| v.as_u64()).unwrap_or(1 << 20).min(4 << 20);
+                // `tail`: only the last bytes (what an agent waits for is at the end; the first line may be cut).
+                if let Some(tail) = p.get("tail").and_then(|v| v.as_u64()) {
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    offset = size.saturating_sub(tail);
+                }
                 read_chunk(&path, offset, max)
             }
             "git.status" => {

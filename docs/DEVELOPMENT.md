@@ -7,6 +7,7 @@
 | `app/` | The macOS app: Swift, AppKit + SwiftUI (SwiftPM package). Terminals are libghostty surfaces. |
 | `core/` | Rust workspace: the `octomux` binary (daemon, holder, CLI) and `octomux-proto` (wire protocol). |
 | `app/editor-web/` | The code viewer (CodeMirror 6), bundled into `app/Resources/editor/` with `bun run build`. |
+| `kit/` | OctomuxKit: Swift package shared with the iPhone app (transcript reader, agent digest, phone protocol and client). `swift run octomux-phone` is a phone on the command line. |
 | `tools/` | Build, release and test scripts, the debug client `dbg`, the UI fixture. |
 | `docs/` | User guide, this file, the design system (`DESIGN.md`), README images. |
 
