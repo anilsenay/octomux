@@ -154,6 +154,8 @@ pub struct Mobile {
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     /// Device tokens the push service said are gone (the app was deleted): dropped at the next notification.
     stale_tokens: Arc<Mutex<Vec<String>>>,
+    /// Sessions phones were told need input: when that ends, their notification is taken back.
+    pushed_waiting: Mutex<std::collections::HashSet<String>>,
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {
@@ -474,6 +476,7 @@ impl Daemon {
                     kind: q["kind"].as_str().unwrap_or("permission").into(),
                     text: q["text"].as_str().unwrap_or("").into(),
                     options: q["options"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+                    detail: q["detail"].as_str().unwrap_or("").into(),
                 }).or_else(|| self.session_copy(&n.session_id).ok().and_then(|s| self.transcript_for(&s)).and_then(|t| pending_prompt(&t)));
                 Ok(apns_payload(&seal(&phone_notification(&n, prompt.as_ref()), &dev.push_key)?, &n.session_id))
             }
@@ -535,42 +538,54 @@ impl Daemon {
         if !stale.is_empty() {
             self.with_devices(|l| for d in l.iter_mut() { if d.apns_token.as_ref().is_some_and(|t| stale.contains(t)) { d.apns_token = None } }, true);
         }
-        // What the agent waits for (its question and answers, or the tool it wants to run), read from the end of its
-        // transcript on the sending thread: the phone shows it and offers the answers on the notification.
-        let transcript = if n.kind == "needs_input" { self.session_copy(&n.session_id).ok().and_then(|s| self.transcript_for(&s)) } else { None };
+        // What the agent waits for (its question, or the tool it wants to run with what it would do), or for a
+        // finished turn its last words: read from the end of its transcript on the sending thread.
+        let transcript = if matches!(n.kind.as_str(), "needs_input" | "done") { self.session_copy(&n.session_id).ok().and_then(|s| self.transcript_for(&s)) } else { None };
         let watching: Vec<String> = self.mobile.conns.lock().unwrap().values()
             .filter(|c| c.viewing.as_deref() == Some(n.session_id.as_str())).map(|c| c.device_id.clone()).collect();
         let targets: Vec<Device> = self.with_devices(|l| l.iter().filter(|d| d.apns_token.is_some() && !watching.contains(&d.id)).cloned().collect(), false);
         if targets.is_empty() {
             return;
         }
+        if n.kind == "needs_input" {
+            self.mobile.pushed_waiting.lock().unwrap().insert(n.session_id.clone());
+        }
         let (n, url, stale) = (n.clone(), cfg.push_url.clone(), self.mobile.stale_tokens.clone());
         std::thread::spawn(move || {
-            // The agent's line for the call can land in its transcript a few seconds after its status says it
-            // waits (Claude writes a question's call late): look again for a while before sending without it.
-            let prompt = transcript.and_then(|p| {
-                for _ in 0..14 {
-                    std::thread::sleep(Duration::from_millis(300));
-                    if let Some(found) = pending_prompt(&p) {
-                        return Some(found);
+            let mut body = phone_notification(&n, None);
+            if let Some(p) = transcript {
+                if n.kind == "needs_input" {
+                    // The agent's line for the call can land in its transcript a few seconds after its status says
+                    // it waits (Claude writes a question's call late): look again for a while.
+                    for _ in 0..14 {
+                        std::thread::sleep(Duration::from_millis(300));
+                        if let Some(found) = pending_prompt(&p) {
+                            body = phone_notification(&n, Some(&found));
+                            break;
+                        }
                     }
-                }
-                None
-            });
-            let body = phone_notification(&n, prompt.as_ref());
-            let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build();
-            for dev in targets {
-                let Ok(payload) = seal(&body, &dev.push_key) else { continue };
-                let token = dev.apns_token.clone().unwrap_or_default();
-                let req = json!({ "token": token, "env": dev.apns_env.clone().unwrap_or_else(|| "production".into()),
-                    "payload": payload, "collapse_id": n.session_id });
-                match agent.post(&url).send_json(req) {
-                    Ok(_) => {}
-                    Err(ureq::Error::Status(410, _)) => stale.lock().unwrap().push(token),
-                    Err(e) => eprintln!("[mobile] push failed: {e}"),
+                } else if let Some(said) = last_reply(&p) {
+                    body["summary"] = json!(said);
                 }
             }
+            send_pushes(&url, &targets, &body, &n.session_id, false, &stale);
         });
+    }
+
+    /// The agent stopped waiting (answered anywhere): phones that were told take their notification back (a
+    /// silent push the app handles; nothing shows).
+    pub(super) fn mobile_waiting_ended(&self, session_id: &str) {
+        if !self.mobile.pushed_waiting.lock().unwrap().remove(session_id) {
+            return;
+        }
+        let cfg = self.mobile_cfg();
+        if cfg.push_url.is_empty() {
+            return;
+        }
+        let targets: Vec<Device> = self.with_devices(|l| l.iter().filter(|d| d.apns_token.is_some()).cloned().collect(), false);
+        let body = json!({ "session_id": session_id, "project_id": "", "kind": "clear", "title": "", "body": "" });
+        let (url, stale, sid) = (cfg.push_url.clone(), self.mobile.stale_tokens.clone(), session_id.to_string());
+        std::thread::spawn(move || send_pushes(&url, &targets, &body, &sid, true, &stale));
     }
 
     // MARK: phone connections
@@ -814,6 +829,58 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Sends one sealed payload to each device through the push service. `background`: a silent push for the app
+/// (taking a notification back), not an alert.
+fn send_pushes(url: &str, targets: &[Device], body: &Value, collapse: &str, background: bool, stale: &Mutex<Vec<String>>) {
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build();
+    for dev in targets {
+        let Ok(payload) = seal(body, &dev.push_key) else { continue };
+        let token = dev.apns_token.clone().unwrap_or_default();
+        let mut req = json!({ "token": token, "env": dev.apns_env.clone().unwrap_or_else(|| "production".into()),
+            "payload": payload, "collapse_id": collapse });
+        if background {
+            req["type"] = json!("background");
+        }
+        match agent.post(url).send_json(req) {
+            Ok(_) => {}
+            Err(ureq::Error::Status(410, _)) => stale.lock().unwrap().push(token),
+            Err(e) => eprintln!("[mobile] push failed: {e}"),
+        }
+    }
+}
+
+/// The agent's last words in its (Claude or Codex) transcript, one line of at most 180 characters, markdown out.
+pub fn last_reply(path: &Path) -> Option<String> {
+    use std::io::Seek;
+    let mut f = std::fs::File::open(path).ok()?;
+    let size = f.metadata().ok()?.len();
+    f.seek(std::io::SeekFrom::Start(size.saturating_sub(128 * 1024))).ok()?;
+    let mut text = String::new();
+    f.read_to_string(&mut text).ok();
+    let mut last = None;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let said = if v["type"] == "assistant" {
+            v.pointer("/message/content").and_then(|c| c.as_array()).and_then(|a| {
+                a.iter().rev().find(|p| p["type"] == "text").and_then(|p| p["text"].as_str()).map(String::from)
+            })
+        } else if v["type"] == "response_item" && v.pointer("/payload/role") == Some(&json!("assistant")) {
+            v.pointer("/payload/content").and_then(|c| c.as_array()).and_then(|a| a.iter().rev().find_map(|p| p["text"].as_str()).map(String::from))
+        } else {
+            None
+        };
+        if let Some(t) = said.filter(|t| !t.trim().is_empty()) {
+            last = Some(t);
+        }
+    }
+    let mut one = last?.replace('\n', " ");
+    for m in ["**", "__", "`", "### ", "## ", "# "] {
+        one = one.replace(m, "");
+    }
+    let one = one.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(if one.chars().count() > 180 { format!("{}…", one.chars().take(179).collect::<String>()) } else { one })
+}
+
 /// What an agent waits for, read from the end of its (Claude) transcript: its newest tool call without a result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingPrompt {
@@ -821,6 +888,8 @@ pub struct PendingPrompt {
     pub kind: String,
     pub text: String,
     pub options: Vec<String>,
+    /// For a permission: what it would do, in a few lines (the whole command, or the edit's first changed lines).
+    pub detail: String,
 }
 
 pub fn pending_prompt(path: &Path) -> Option<PendingPrompt> {
@@ -851,12 +920,25 @@ pub fn pending_prompt(path: &Path) -> Option<PendingPrompt> {
     if name == "AskUserQuestion" {
         let q = input.pointer("/questions/0")?;
         let options = q["options"].as_array().map(|a| a.iter().filter_map(|o| o["label"].as_str().map(String::from)).collect()).unwrap_or_default();
-        return Some(PendingPrompt { kind: "question".into(), text: q["question"].as_str()?.to_string(), options });
+        return Some(PendingPrompt { kind: "question".into(), text: q["question"].as_str()?.to_string(), options, detail: String::new() });
     }
     let detail = ["command", "file_path", "pattern", "url", "path", "description"].iter()
         .find_map(|k| input[*k].as_str()).map(|d| d.lines().next().unwrap_or("").chars().take(120).collect::<String>()).unwrap_or_default();
-    let text = if detail.is_empty() { name } else { format!("{name}({})", detail.replace(&util::home_dir().to_string_lossy().to_string(), "~")) };
-    Some(PendingPrompt { kind: "permission".into(), text, options: vec![] })
+    let home = util::home_dir().to_string_lossy().to_string();
+    let clip = |s: &str, n: usize| if s.chars().count() > n { format!("{}…", s.chars().take(n - 1).collect::<String>()) } else { s.to_string() };
+    // More than the first line: the whole command, or the edit's first lines out and in.
+    let more = if let Some(cmd) = input["command"].as_str().filter(|c| c.contains('\n') || c.chars().count() > 60) {
+        clip(cmd, 400)
+    } else if let (Some(old), Some(new)) = (input["old_string"].as_str(), input["new_string"].as_str()) {
+        let first = |s: &str| s.lines().take(3).map(|l| clip(l, 80)).collect::<Vec<_>>();
+        first(old).iter().map(|l| format!("− {l}")).chain(first(new).iter().map(|l| format!("+ {l}"))).collect::<Vec<_>>().join("\n")
+    } else if let Some(content) = input["content"].as_str() {
+        content.lines().take(4).map(|l| clip(l, 80)).collect::<Vec<_>>().join("\n")
+    } else {
+        String::new()
+    };
+    let text = if detail.is_empty() { name } else { format!("{name}({})", clip(&detail, 60).replace(&home, "~")) };
+    Some(PendingPrompt { kind: "permission".into(), text, options: vec![], detail: more })
 }
 
 /// The notification as the phone gets it: with what the agent waits for, when known.
@@ -866,6 +948,9 @@ fn phone_notification(n: &Notification, p: Option<&PendingPrompt>) -> Value {
         v["prompt_kind"] = json!(p.kind);
         v["prompt"] = json!(p.text);
         v["options"] = json!(p.options);
+        if !p.detail.is_empty() {
+            v["detail"] = json!(p.detail);
+        }
     }
     v
 }
@@ -1496,11 +1581,16 @@ mod tests {
         t += &line(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]}}));
         t += &line(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"AskUserQuestion","input":{"questions":[{"question":"Which one?","options":[{"label":"A"},{"label":"B"},{"label":"C"}]}]}}]}}));
         std::fs::write(&f, &t).unwrap();
-        assert_eq!(pending_prompt(&f), Some(PendingPrompt { kind: "question".into(), text: "Which one?".into(), options: vec!["A".into(), "B".into(), "C".into()] }));
+        assert_eq!(pending_prompt(&f), Some(PendingPrompt { kind: "question".into(), text: "Which one?".into(), options: vec!["A".into(), "B".into(), "C".into()], detail: String::new() }));
         t += &line(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"A"}]}}));
         t += &line(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"c","name":"Bash","input":{"command":"git status\nmore"}}]}}));
         std::fs::write(&f, &t).unwrap();
-        assert_eq!(pending_prompt(&f).unwrap().text, "Bash(git status)");
+        let p = pending_prompt(&f).unwrap();
+        assert_eq!(p.text, "Bash(git status)");
+        assert_eq!(p.detail, "git status\nmore", "a command over several lines shows whole");
+        t += &line(json!({"type":"assistant","message":{"content":[{"type":"text","text":"Done: **3 files** changed.\nTests pass."}]}}));
+        std::fs::write(&f, &t).unwrap();
+        assert_eq!(last_reply(&f).as_deref(), Some("Done: 3 files changed. Tests pass."));
         let _ = std::fs::remove_dir_all(dir);
     }
 

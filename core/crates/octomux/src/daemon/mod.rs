@@ -1401,8 +1401,13 @@ impl Daemon {
             }
             let name = |a: Activity| serde_json::to_value(a).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
             self.events.push(util::now_millis(), id, "state", &format!("{} → {}", name(s.activity), name(new)), "");
+            let was = s.activity;
             s.activity = new;
             s.last_activity_at = util::now_secs();
+            if was == Activity::NeedsInput {
+                // Answered (here, in the terminal or from the phone): the phone's notification about it goes.
+                self.mobile_waiting_ended(id);
+            }
             self.activity_at.lock().unwrap().insert(id.to_string(), util::now_millis());
             if matches!(new, Activity::Done | Activity::NeedsInput | Activity::Error) {
                 s.unread = true;

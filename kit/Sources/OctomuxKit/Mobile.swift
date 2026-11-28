@@ -137,6 +137,9 @@ public struct MNotification: Codable, Equatable, Sendable {
     public var promptKind: String?
     public var prompt: String?
     public var options: [String]?
+    /// A permission's detail (the whole command, the edit's first lines); a finished turn's last words.
+    public var detail: String?
+    public var summary: String?
 
     public init(sessionId: String, projectId: String, kind: String, title: String, body: String,
                 promptKind: String? = nil, prompt: String? = nil, options: [String]? = nil) {
