@@ -138,6 +138,8 @@ struct Conn {
 struct Running {
     port: u16,
     stop: Arc<AtomicBool>,
+    /// The Bonjour record that tells phones on this network where the Mac is now (its address can change).
+    bonjour: Option<bonjour::Advert>,
 }
 
 #[derive(Default)]
@@ -351,7 +353,12 @@ impl Daemon {
         let listener = TcpListener::bind(("0.0.0.0", cfg.port)).with_context(|| format!("port {}", cfg.port))?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
-        *running = Some(Running { port, stop: stop.clone() });
+        let fp = self.mobile_identity().map(|i| i.fingerprint.clone()).unwrap_or_default();
+        let bonjour = bonjour::Advert::new(port, &fp);
+        if bonjour.is_none() {
+            eprintln!("[mobile] couldn't advertise on Bonjour; phones find the Mac by its last known addresses only");
+        }
+        *running = Some(Running { port, stop: stop.clone(), bonjour });
         eprintln!("[mobile] listening on port {port}");
         let d = self.clone();
         let open = Arc::new(AtomicU32::new(0));
@@ -813,6 +820,7 @@ impl Daemon {
 }
 
 fn stop_listener(r: Running) {
+    drop(r.bonjour);
     r.stop.store(true, Ordering::SeqCst);
     // Wake the accept loop so it sees the flag.
     let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], r.port)), Duration::from_millis(300));
@@ -1607,5 +1615,58 @@ mod tests {
         let r = read_chunk(&f, 5, 100).unwrap();
         assert_eq!(r["text"], "bbbb\ncc");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Bonjour (`_octomux._tcp`): a paired phone that can't reach the Mac at the addresses it knows (a new DHCP lease, a
+/// new network) finds it here, by the certificate fingerprint in the TXT record, and learns its address. The system's
+/// mDNSResponder keeps the record while the registration is alive.
+mod bonjour {
+    use std::ffi::{c_char, c_void, CString};
+
+    type DnsServiceRef = *mut c_void;
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        #[allow(clippy::too_many_arguments)]
+        fn DNSServiceRegister(sd_ref: *mut DnsServiceRef, flags: u32, interface_index: u32, name: *const c_char, regtype: *const c_char,
+                              domain: *const c_char, host: *const c_char, port: u16, txt_len: u16, txt_record: *const c_void,
+                              callback: *const c_void, context: *mut c_void) -> i32;
+        fn DNSServiceRefDeallocate(sd_ref: DnsServiceRef);
+    }
+
+    pub struct Advert(DnsServiceRef);
+    // The ref is only handed back to dns_sd (on drop), never used from two threads at once.
+    unsafe impl Send for Advert {}
+
+    impl Advert {
+        #[cfg(target_os = "macos")]
+        pub fn new(port: u16, fingerprint: &str) -> Option<Advert> {
+            let mut txt = Vec::new();
+            for kv in [format!("fp={fingerprint}"), "v=1".to_string()] {
+                txt.push(kv.len() as u8);
+                txt.extend_from_slice(kv.as_bytes());
+            }
+            let regtype = CString::new("_octomux._tcp").ok()?;
+            let mut r: DnsServiceRef = std::ptr::null_mut();
+            // Name NULL: the Mac's computer name; port in network byte order.
+            let err = unsafe {
+                DNSServiceRegister(&mut r, 0, 0, std::ptr::null(), regtype.as_ptr(), std::ptr::null(), std::ptr::null(), port.to_be(),
+                                   txt.len() as u16, txt.as_ptr() as *const c_void, std::ptr::null(), std::ptr::null_mut())
+            };
+            (err == 0 && !r.is_null()).then_some(Advert(r))
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        pub fn new(_port: u16, _fingerprint: &str) -> Option<Advert> {
+            None
+        }
+    }
+
+    impl Drop for Advert {
+        fn drop(&mut self) {
+            #[cfg(target_os = "macos")]
+            unsafe { DNSServiceRefDeallocate(self.0) }
+        }
     }
 }

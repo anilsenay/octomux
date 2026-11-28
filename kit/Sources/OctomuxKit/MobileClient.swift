@@ -308,7 +308,7 @@ extension MobileConnection {
         // The first to open (local addresses are listed first and usually answer first anyway).
         let winner: Int? = await withTaskGroup(of: Int?.self) { g in
             for (i, c) in conns.enumerated() {
-                g.addTask { (try? await c.waitOpen(timeout: 6)) != nil ? i : nil }
+                g.addTask { (try? await c.waitOpen(timeout: 4)) != nil ? i : nil }
             }
             for await i in g {
                 if let i {
