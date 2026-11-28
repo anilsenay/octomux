@@ -1309,6 +1309,22 @@ impl PhoneConn {
                 }
                 Ok(json!({ "ok": true }))
             }
+            // An image the phone attaches to a message (a screenshot): kept where the Mac app keeps pasted ones;
+            // the message then names its path (`@path` for Claude, as on the Mac).
+            "attachment.put" => {
+                use base64::Engine;
+                let data = base64::engine::general_purpose::STANDARD.decode(req("data")?.as_bytes()).map_err(|_| anyhow!("bad data"))?;
+                let ext = match data.get(..4) {
+                    Some([0x89, b'P', b'N', b'G']) => "png",
+                    Some([0xFF, 0xD8, 0xFF, _]) => "jpg",
+                    _ => bail!("only PNG or JPEG images"),
+                };
+                let dir = std::env::temp_dir().join("octomux-attachments");
+                std::fs::create_dir_all(&dir)?;
+                let path = dir.join(format!("phone-{}-{}.{ext}", util::now_secs(), &util::short_id()[..6]));
+                write_private(&path, &data)?;
+                Ok(json!({ "path": path.to_string_lossy() }))
+            }
             // The phone started a Live Activity: pushes keep it current while the app isn't open.
             "liveactivity.register" => {
                 let token = req("token")?;
