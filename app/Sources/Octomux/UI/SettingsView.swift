@@ -3,7 +3,7 @@ import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
     case general = "General", appearance = "Appearance", layout = "Layout", terminal = "Terminal", notifications = "Notifications", permissions = "Permissions", keyboard = "Keyboard"
-    case agents = "Agents", mcp = "MCP", prompts = "Prompts", inbox = "Inbox", workspaces = "Workspaces", projects = "Projects", sessions = "Sessions", hosts = "Hosts"
+    case agents = "Agents", mcp = "MCP", prompts = "Prompts", inbox = "Inbox", workspaces = "Workspaces", projects = "Projects", sessions = "Sessions", hosts = "Hosts", mobile = "Mobile"
     case features = "Features", advanced = "Advanced"
     var id: String { rawValue }
     /// Its sections are listed under it in the sidebar. Not for pages whose sections come from data loaded after
@@ -25,6 +25,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .notifications: return "bell"
         case .permissions: return "lock.shield"
         case .hosts: return "network"
+        case .mobile: return "iphone"
         case .features: return "flask"
         case .keyboard: return "keyboard"
         case .advanced: return "wrench.and.screwdriver"
@@ -48,6 +49,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .projects: return "A project's name, folder, color and icon, where its worktrees go, and the scripts they run."
         case .sessions: return "What runs in your tabs right now, what it costs, and when idle agents stop."
         case .hosts: return "Machines that run their own Octomux daemon, reached over SSH."
+        case .mobile: return "Octomux for iPhone: pair a phone, the phones you paired, and what they are told."
         case .features: return "Optional parts of Octomux you can turn on or off."
         case .advanced: return "The daemon behind your sessions, its data and its logs."
         }
@@ -58,7 +60,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     /// Sidebar groups, in order.
     static let groups: [(title: String, items: [SettingsSection])] = [
         ("App", [.general, .appearance, .layout, .terminal, .notifications, .permissions, .keyboard]),
-        ("Work", [.agents, .mcp, .prompts, .inbox, .workspaces, .projects, .sessions, .hosts]),
+        ("Work", [.agents, .mcp, .prompts, .inbox, .workspaces, .projects, .sessions, .hosts, .mobile]),
         ("Advanced", [.features, .advanced]),
     ]
 }
@@ -203,6 +205,7 @@ struct SettingsView: View {
         case .projects: ProjectSettings()
         case .sessions: SessionsSettings()
         case .hosts: HostsSettings()
+        case .mobile: MobileSettings()
         case .features: FeatureSettings()
         case .keyboard: KeyboardSettings()
         case .advanced: AdvancedSettings()
