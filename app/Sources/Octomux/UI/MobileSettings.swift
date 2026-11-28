@@ -101,6 +101,9 @@ struct MobileSettings: View {
                 SettingRow("Needs input") { SettingSwitch(isOn: flag("notify_needs_input")) }
                 SettingRow("Finished") { SettingSwitch(isOn: flag("notify_done")) }
                 SettingRow("Stopped on an error") { SettingSwitch(isOn: flag("notify_error")) }
+                SettingRow("Usage limits", desc: "When an agent's 5-hour or weekly limit passes 90%, and when it resets.") {
+                    SettingSwitch(isOn: flag("notify_usage"))
+                }
                 SettingRow("Not while I'm at this Mac", desc: "While you use this Mac (input in the last two minutes, screen unlocked) it tells you itself: an agent waiting is pushed only once you leave it, if it still waits.") {
                     SettingSwitch(isOn: flag("quiet_at_mac"))
                 }

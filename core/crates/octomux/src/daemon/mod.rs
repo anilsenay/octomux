@@ -789,15 +789,22 @@ impl Daemon {
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let n = readings.len();
+        let mut crossed: Vec<(String, f64, f64, Option<i64>)> = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
             let store = self.store.lock().unwrap();
             for (window, pct, resets_at) in readings {
                 let r = UsageReading { profile_id: profile_id.to_string(), window, used_percent: pct, resets_at, observed_at: now };
+                if let Some(old) = st.usage.iter().find(|x| x.profile_id == r.profile_id && x.window == r.window) {
+                    crossed.push((r.window.clone(), old.used_percent, r.used_percent, r.resets_at));
+                }
                 st.usage.retain(|x| !(x.profile_id == r.profile_id && x.window == r.window));
                 let _ = store.put("usage", &format!("{}:{}", r.profile_id, r.window), &r);
                 st.usage.push(r);
             }
+        }
+        for (window, before, after, resets_at) in crossed {
+            self.mobile_usage_changed(profile_id, &window, before, after, resets_at);
         }
         self.changed();
         n

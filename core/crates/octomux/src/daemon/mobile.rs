@@ -65,6 +65,9 @@ struct Config {
     /// until you leave it; finished turns and errors aren't pushed.
     #[serde(default = "yes")]
     quiet_at_mac: bool,
+    /// An agent's 5-hour or weekly limit past 90%, and back after it reset.
+    #[serde(default = "yes")]
+    notify_usage: bool,
 }
 
 fn default_port() -> u16 {
@@ -81,7 +84,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: false, port: default_port(), push_url: default_push_url(), notify_needs_input: true, notify_done: true, notify_error: true, quiet_at_mac: true }
+        Config { enabled: false, port: default_port(), push_url: default_push_url(), notify_needs_input: true, notify_done: true, notify_error: true, quiet_at_mac: true, notify_usage: true }
     }
 }
 
@@ -172,6 +175,10 @@ pub struct Mobile {
     held_waiting: Arc<Mutex<std::collections::HashSet<String>>>,
     /// The Live Activity feed runs (once per daemon).
     la_started: AtomicBool,
+    /// The widget feed runs (once per daemon).
+    widget_started: AtomicBool,
+    /// Usage windows (`profile:window`) phones heard are past 90%, until they reset.
+    usage_alerted: Mutex<std::collections::HashSet<String>>,
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {
@@ -348,6 +355,7 @@ impl Daemon {
     /// At start: listen when phones are turned on.
     pub(super) fn mobile_start(self: &Arc<Self>) {
         self.start_live_activity_feed();
+        self.start_widget_feed();
         if self.mobile_cfg().enabled {
             if let Err(e) = self.mobile_listen() {
                 eprintln!("[mobile] not listening: {e:#}");
@@ -434,7 +442,7 @@ impl Daemon {
                 if let Some(u) = p.get("push_url").and_then(|v| v.as_str()) {
                     cfg.push_url = u.trim().to_string();
                 }
-                for (k, f) in [("notify_needs_input", &mut cfg.notify_needs_input), ("notify_done", &mut cfg.notify_done), ("notify_error", &mut cfg.notify_error), ("quiet_at_mac", &mut cfg.quiet_at_mac)] {
+                for (k, f) in [("notify_needs_input", &mut cfg.notify_needs_input), ("notify_done", &mut cfg.notify_done), ("notify_error", &mut cfg.notify_error), ("quiet_at_mac", &mut cfg.quiet_at_mac), ("notify_usage", &mut cfg.notify_usage)] {
                     if let Some(b) = p.get(k).and_then(|v| v.as_bool()) {
                         *f = b;
                     }
@@ -537,7 +545,7 @@ impl Daemon {
             "request": request,
             "enabled": cfg.enabled, "listening": running.is_some(), "port": running.unwrap_or(cfg.port), "fingerprint": fp,
             "name": name, "addresses": addrs, "devices": devices, "pairing": pairing, "push_url": cfg.push_url,
-            "notify_needs_input": cfg.notify_needs_input, "notify_done": cfg.notify_done, "notify_error": cfg.notify_error, "quiet_at_mac": cfg.quiet_at_mac, "at_mac": presence::at_mac(),
+            "notify_needs_input": cfg.notify_needs_input, "notify_done": cfg.notify_done, "notify_error": cfg.notify_error, "quiet_at_mac": cfg.quiet_at_mac, "notify_usage": cfg.notify_usage, "at_mac": presence::at_mac(),
         })
     }
 
@@ -654,6 +662,88 @@ impl Daemon {
             "agents": agents, "oldest": oldest })
     }
 
+    /// What a phone's widgets show (sealed in a background push, so titles are fine): the agents (waiting, then
+    /// working, then done), up to six rows with titles, and each agent's 5-hour and weekly usage. Field names are
+    /// the phone's `WidgetSnapshot` (snake case).
+    fn widget_state(&self) -> Value {
+        let st = self.state.lock().unwrap();
+        let shown: Vec<&Session> = st.sessions.iter()
+            .filter(|s| s.placement != octomux_proto::control::Placement::Dock
+                && !matches!(s.state, octomux_proto::control::SessionState::Stopped | octomux_proto::control::SessionState::Exited))
+            .collect();
+        let kind_of = |s: &Session| -> String {
+            s.profile_id.as_ref().and_then(|id| st.profiles.iter().find(|p| &p.id == id))
+                .and_then(|p| serde_json::to_value(p.kind).ok()).and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_else(|| if s.agent_app.is_some() { "generic".into() } else { "terminal".into() })
+        };
+        let rank = |a: Activity| match a { Activity::NeedsInput => 0, Activity::Working => 1, _ => 2 };
+        let mut list: Vec<&&Session> = shown.iter().filter(|s| matches!(s.activity, Activity::NeedsInput | Activity::Working | Activity::Done)).collect();
+        list.sort_by_key(|s| (rank(s.activity), if s.activity == Activity::NeedsInput { s.last_activity_at as i64 } else { -(s.last_activity_at as i64) }));
+        let status = |s: &Session| match s.activity { Activity::NeedsInput => "waiting", Activity::Working => "working", _ => "done" };
+        let agents: Vec<Value> = list.iter().take(8).map(|s| json!({ "kind": kind_of(s), "status": status(s) })).collect();
+        let rows: Vec<Value> = list.iter().take(6).map(|s| {
+            let title = if !s.custom_title.is_empty() { s.custom_title.clone() } else if !s.agent_title.is_empty() { s.agent_title.clone() } else { s.title.clone() };
+            json!({ "id": s.id, "title": title.chars().take(60).collect::<String>(), "kind": kind_of(s), "status": status(s), "since": s.last_activity_at })
+        }).collect();
+        let mut profiles: Vec<_> = st.profiles.iter().collect();
+        profiles.sort_by_key(|p| p.sort);
+        let mut usage: Vec<Value> = Vec::new();
+        for p in profiles {
+            for (label, windows) in [("5h", ["five_hour", "primary"]), ("week", ["seven_day", "secondary"])] {
+                if let Some(u) = st.usage.iter().find(|u| u.profile_id == p.id && windows.contains(&u.window.as_str())) {
+                    let kind = serde_json::to_value(p.kind).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+                    usage.push(json!({ "name": p.name, "kind": kind, "window": label, "pct": u.used_percent, "resets_at": u.resets_at }));
+                }
+            }
+        }
+        let count = |a: Activity| shown.iter().filter(|s| s.activity == a).count();
+        json!({ "mac": host_name(), "device_id": "", "updated": util::now_secs(), "waiting": count(Activity::NeedsInput), "working": count(Activity::Working),
+            "done": count(Activity::Done), "agents": agents, "rows": rows, "usage": usage })
+    }
+
+    /// Keeps phones' widgets current while their app isn't open: a sealed background push when what they'd show
+    /// changed, at most every five minutes per phone (iOS throttles background pushes anyway).
+    fn start_widget_feed(self: &Arc<Self>) {
+        if self.mobile.widget_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let d = self.clone();
+        let (tx, rx): (Sender<String>, Receiver<String>) = channel();
+        d.subs.lock().unwrap().push(tx);
+        std::thread::spawn(move || {
+            let mut sent: HashMap<String, (Value, Instant)> = HashMap::new();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(30)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    _ => while rx.try_recv().is_ok() {},
+                }
+                let cfg = d.mobile_cfg();
+                if cfg.push_url.is_empty() {
+                    continue;
+                }
+                let connected: Vec<String> = d.mobile.conns.lock().unwrap().values().map(|c| c.device_id.clone()).collect();
+                let targets: Vec<Device> = d.with_devices(|l| l.iter().filter(|x| x.apns_token.is_some() && !connected.contains(&x.id)).cloned().collect(), false);
+                if targets.is_empty() {
+                    continue;
+                }
+                let mut snap = d.widget_state();
+                let mut content = snap.clone();
+                content["updated"] = json!(0);
+                for dev in targets {
+                    match sent.get(&dev.id) {
+                        Some((last, _)) if *last == content => continue,
+                        Some((_, at)) if at.elapsed() < Duration::from_secs(300) => continue,
+                        _ => {}
+                    }
+                    snap["updated"] = json!(util::now_secs());
+                    let body = json!({ "session_id": "", "project_id": "", "kind": "widget", "title": "", "body": "", "widget": snap });
+                    send_pushes(&cfg.push_url, std::slice::from_ref(&dev), &body, "widget", true, &d.mobile.stale_tokens);
+                    sent.insert(dev.id.clone(), (content.clone(), Instant::now()));
+                }
+            }
+        });
+    }
+
     /// Keeps phones' Live Activities current: on each state change (at most every 5 s per phone, at once when one
     /// more agent waits) a push to the phones not connected (an open app updates its own); once nothing waits or
     /// works for 10 minutes, the Live Activity ends.
@@ -720,6 +810,43 @@ impl Daemon {
                 }
             }
         });
+    }
+
+    /// A usage reading moved: past 90% of a 5-hour or weekly window, phones hear it once (with when it resets);
+    /// back under 50% after that (it reset), they hear that too. Not while you're at the Mac (its usage meter is
+    /// in front of you).
+    pub(super) fn mobile_usage_changed(&self, profile_id: &str, window: &str, before: f64, after: f64, resets_at: Option<i64>) {
+        let label = match window {
+            "five_hour" | "primary" => "5-hour",
+            "seven_day" | "secondary" => "weekly",
+            _ => return,
+        };
+        let key = format!("{profile_id}:{window}");
+        let alerted = self.mobile.usage_alerted.lock().unwrap().contains(&key);
+        let alert = usage_alert(&self.profile_name(profile_id), label, before, after, resets_at, util::now_secs() as i64, alerted);
+        // Remembered whether or not it's pushed below (off, at the Mac): one alert per time past 90%, until it reset.
+        {
+            let mut a = self.mobile.usage_alerted.lock().unwrap();
+            if after >= 90.0 { a.insert(key); } else if after < 50.0 { a.remove(&key); }
+        }
+        let Some((title, body)) = alert else {
+            return;
+        };
+        let cfg = self.mobile_cfg();
+        if !cfg.notify_usage || cfg.push_url.is_empty() || (cfg.quiet_at_mac && presence::at_mac()) {
+            return;
+        }
+        let targets: Vec<Device> = self.with_devices(|l| l.iter().filter(|d| d.apns_token.is_some()).cloned().collect(), false);
+        if targets.is_empty() {
+            return;
+        }
+        let body = json!({ "session_id": "", "project_id": "", "kind": "usage", "title": title, "body": body });
+        let (url, stale, collapse) = (cfg.push_url.clone(), self.mobile.stale_tokens.clone(), format!("usage-{profile_id}-{window}"));
+        std::thread::spawn(move || send_pushes(&url, &targets, &body, &collapse, false, &stale));
+    }
+
+    fn profile_name(&self, id: &str) -> String {
+        self.state.lock().unwrap().profiles.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| "Agent".into())
     }
 
     /// The agent stopped waiting (answered anywhere): phones that were told take their notification back (a
@@ -984,6 +1111,22 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Sends one sealed payload to each device through the push service. `background`: a silent push for the app
 /// (taking a notification back), not an alert.
+/// What to tell phones when a usage window moved: past 90% once (with when it resets), and back under 50% after
+/// that (it reset); nothing in between, so a reading going 89 ↔ 91 doesn't repeat it.
+/// `alerted`: phones were already told this window is past 90% (until it resets).
+fn usage_alert(name: &str, label: &str, before: f64, after: f64, resets_at: Option<i64>, now: i64, alerted: bool) -> Option<(String, String)> {
+    if before < 90.0 && after >= 90.0 && !alerted {
+        let left = resets_at.map(|t| t - now).filter(|d| *d > 0).map(|d| {
+            if d >= 3600 { format!(" · resets in {}h {}m", d / 3600, d % 3600 / 60) } else { format!(" · resets in {}m", (d / 60).max(1)) }
+        }).unwrap_or_default();
+        Some((format!("{name} {label} limit at {}%", after.round()), format!("Used {}% of its {label} window{left}.", after.round())))
+    } else if (alerted || before >= 90.0) && after < 50.0 {
+        Some((format!("{name} is back"), format!("Its {label} limit reset.")))
+    } else {
+        None
+    }
+}
+
 /// One Live Activity push (its content is not sealed: Apple shows it as sent). Returns the push service's status
 /// when it refused (410: the activity is gone).
 fn send_live_activity(url: &str, token: &str, env: Option<&str>, activity: &Value, urgent: bool) -> Option<u16> {
@@ -1736,6 +1879,20 @@ fn create_worktree(project: &str, branch: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_alerts_once_past_90_and_once_back() {
+        let now = 1_000_000;
+        let (t, b) = usage_alert("Claude", "5-hour", 85.0, 91.0, Some(now + 4800), now, false).unwrap();
+        assert_eq!(t, "Claude 5-hour limit at 91%");
+        assert_eq!(b, "Used 91% of its 5-hour window · resets in 1h 20m.");
+        assert!(usage_alert("Claude", "5-hour", 91.0, 89.0, None, now, true).is_none(), "dipping under 90 says nothing");
+        assert!(usage_alert("Claude", "5-hour", 89.0, 92.0, None, now, true).is_none(), "nor going past it again: told once");
+        assert!(usage_alert("Claude", "5-hour", 95.0, 60.0, None, now, true).is_none(), "not back until it reset");
+        assert_eq!(usage_alert("Codex", "weekly", 95.0, 3.0, None, now, true).unwrap().0, "Codex is back");
+        assert_eq!(usage_alert("Codex", "weekly", 95.0, 3.0, None, now, false).unwrap().0, "Codex is back", "after a restart too");
+        assert!(usage_alert("Claude", "5-hour", 10.0, 40.0, None, now, false).is_none());
+    }
 
     #[test]
     fn emoji_match_the_phone() {
