@@ -153,6 +153,10 @@ pub enum Role {
     Monitor,
     /// One-shot requests (tests, debugging).
     Control,
+    /// A viewer on another device (the phone): gets a snapshot and the live output and may send input, but never
+    /// resizes the session (it draws it at the session's own size) and leaves terminal queries to the attached
+    /// terminals. Told the size up front and on every resize (`HolderEvent::Resized`).
+    View,
 }
 
 /// Requests over the holder data plane (`Kind::Request`).
@@ -191,6 +195,8 @@ pub enum HolderEvent {
     Activity,
     /// Input with Enter in it was written to the program.
     Submit,
+    /// The session's grid size (to `View` clients: before the snapshot and after each resize).
+    Resized { cols: u16, rows: u16 },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

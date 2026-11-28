@@ -486,7 +486,7 @@ impl Shared {
         inner.process(data);
         let events = std::mem::take(&mut inner.parser.callbacks_mut().events);
         let replies = std::mem::take(&mut inner.parser.callbacks_mut().replies);
-        Self::broadcast_locked(&mut inner, |r| r == Role::Attach, &Frame::new(Kind::Output, data.to_vec()));
+        Self::broadcast_locked(&mut inner, |r| r == Role::Attach || r == Role::View, &Frame::new(Kind::Output, data.to_vec()));
         for ev in events {
             Self::broadcast_locked(&mut inner, |r| r == Role::Monitor, &Frame::json(Kind::Event, &ev));
         }
@@ -519,6 +519,7 @@ impl Shared {
             inner.tainted = true;
         }
         inner.parser.screen_mut().set_size(rows, cols);
+        Self::broadcast_locked(&mut inner, |r| r == Role::View, &Frame::json(Kind::Event, &HolderEvent::Resized { cols, rows }));
         drop(inner);
         let _ = self.master.lock().unwrap().resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         self.write_info();
@@ -590,7 +591,7 @@ impl Shared {
         }
         let bytes = repaint_bytes(inner.parser.screen());
         let n = bytes.len();
-        Self::broadcast_locked(&mut inner, |r| r == Role::Attach, &Frame::new(Kind::Output, bytes));
+        Self::broadcast_locked(&mut inner, |r| r == Role::Attach || r == Role::View, &Frame::new(Kind::Output, bytes));
         drop(inner);
         log_line(format!("[holder {}] resize settled: repainted {n} bytes", self.id));
     }
@@ -791,6 +792,15 @@ fn serve_client(shared: Arc<Shared>, stream: UnixStream) -> Result<()> {
         let mut inner = shared.inner.lock().unwrap();
         client_id = inner.next_client;
         inner.next_client += 1;
+        if hello.role == Role::View {
+            // A viewer draws the session at its size: tell it, then the screen as it is.
+            let size = HolderEvent::Resized { cols: inner.cols, rows: inner.rows };
+            let _ = tx.send(Frame::json(Kind::Event, &size).encode());
+            let title = inner.parser.callbacks().title.clone();
+            let main = inner.main_snapshot.clone();
+            let snap = snapshot_with_history(inner.parser.screen_mut(), &title, main.as_deref(), HISTORY_REPLAY);
+            let _ = tx.send(Frame::new(Kind::Snapshot, snap).encode());
+        }
         if hello.role == Role::Attach {
             // Size first, so the snapshot matches the client's grid.
             if hello.cols > 0 && hello.rows > 0 && (hello.cols != inner.cols || hello.rows != inner.rows) {
@@ -817,7 +827,7 @@ fn serve_client(shared: Arc<Shared>, stream: UnixStream) -> Result<()> {
             _ => break,
         };
         match frame.kind {
-            Kind::Input if hello.role == Role::Attach || hello.role == Role::Control => {
+            Kind::Input if matches!(hello.role, Role::Attach | Role::Control | Role::View) => {
                 shared.write_input(&frame.payload);
                 // Enter: the daemon learns a question the program asked was answered (no hook says so).
                 if frame.payload.contains(&b'\r') {
@@ -825,7 +835,7 @@ fn serve_client(shared: Arc<Shared>, stream: UnixStream) -> Result<()> {
                     Shared::broadcast_locked(&mut inner, |r| r == Role::Monitor, &Frame::json(Kind::Event, &HolderEvent::Submit));
                 }
             }
-            Kind::Resize => {
+            Kind::Resize if hello.role != Role::View => {
                 if let Some((c, r)) = frame.parse_resize() {
                     if shared.resize(c, r) {
                         shared.schedule_resync();

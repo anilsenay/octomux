@@ -20,6 +20,14 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 signal-hook = "0.4"
+# Phone connection (daemon/mobile.rs): TLS with a self-signed certificate the phone pins, WebSocket framing,
+# AES-GCM for push payloads, HTTPS to the push service.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "crypto"] }
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+ring = "0.17"
+base64 = "0.22"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 
 [dev-dependencies]
 vt100 = "0.16"

@@ -5,6 +5,7 @@
 
 pub mod agents;
 pub mod integration;
+pub mod mobile;
 pub mod perms;
 pub mod power;
 pub mod resources;
@@ -37,6 +38,8 @@ pub struct Daemon {
     spawning: Mutex<HashSet<String>>,
     /// First message for agent sessions about to be spawned (`session.create` `prompt`).
     prompts: Mutex<HashMap<String, String>>,
+    /// Paired phones and their connections (mobile.rs).
+    mobile: mobile::Mobile,
     claude_usage_running: std::sync::atomic::AtomicBool,
     /// Set when a Claude session finished a turn: the usage loop probes `/usage` shortly after.
     usage_poke: Mutex<Option<(Instant, Vec<String>)>>,
@@ -268,6 +271,7 @@ pub fn run(paths: Paths) -> Result<()> {
         monitored: Mutex::new(HashSet::new()),
         spawning: Mutex::new(HashSet::new()),
         prompts: Mutex::new(HashMap::new()),
+        mobile: mobile::Mobile::default(),
         claude_usage_running: std::sync::atomic::AtomicBool::new(false),
         usage_poke: Mutex::new(None),
         resource_prev: Mutex::new(HashMap::new()),
@@ -310,6 +314,7 @@ pub fn run(paths: Paths) -> Result<()> {
         let d = d.clone();
         std::thread::spawn(move || broadcaster(d, dirty_rx));
     }
+    d.mobile_start();
     {
         // The user's login environment must be known before sessions are restored
         // (after a reboot the daemon starts from launchd with a minimal PATH).
@@ -438,6 +443,7 @@ impl Daemon {
 
     /// Stores a notification (notification center) and tells the clients.
     fn notify(&self, n: Notification) {
+        self.mobile_notify(&n);
         let stored = self.store.lock().unwrap().add_notification(&n);
         match stored {
             Ok(st) => self.emit("notify", serde_json::to_value(st).unwrap()),
@@ -1601,6 +1607,8 @@ impl Daemon {
                     self.set_activity(id, Activity::Working);
                 }
             }
+            // Only viewers get these; the daemon's monitor never does.
+            HolderEvent::Resized { .. } => {}
         }
     }
 
@@ -1764,6 +1772,7 @@ impl Daemon {
             "hello" => Ok(json!({ "version": octomux_proto::PROTOCOL_VERSION, "pid": std::process::id(), "home": self.paths.home,
                 "daemon_version": env!("CARGO_PKG_VERSION"), "stale": binary_replaced() })),
             "state.get" => Ok(serde_json::to_value(&*self.state.lock().unwrap())?),
+            m if m.starts_with("mobile.") => self.mobile_control(m, p),
             "daemon.shutdown" => Ok(json!({ "ok": true })),
             // Stop Octomux entirely (Settings): every session's program, then the daemon (it exits after the
             // reply; launchd leaves a clean exit alone). The sessions stay listed as interrupted and their exit

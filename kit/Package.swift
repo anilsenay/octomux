@@ -9,6 +9,8 @@ let package = Package(
     products: [.library(name: "OctomuxKit", targets: ["OctomuxKit"])],
     targets: [
         .target(name: "OctomuxKit", path: "Sources/OctomuxKit"),
+        // A phone on the command line, for testing the Mac side (not shipped).
+        .executableTarget(name: "octomux-phone", dependencies: ["OctomuxKit"], path: "Sources/octomux-phone"),
         .testTarget(name: "OctomuxKitTests", dependencies: ["OctomuxKit"], path: "Tests/OctomuxKitTests"),
     ]
 )

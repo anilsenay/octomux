@@ -1,0 +1,1177 @@
+//! Octomux for iPhone: the daemon serves paired phones directly, over TLS on the local network (or a VPN such as
+//! Tailscale). No account and no server in between: the Mac shows a QR code with its certificate's fingerprint,
+//! its addresses and a one-time code; the phone pins that certificate and gets a per-device secret.
+//!
+//! The phone speaks WebSocket. Text frames are JSON: `{id, method, params}` requests, `{id, result|error}`
+//! replies, `{event, data}` events. Binary frames carry terminal streams: `[u32 BE stream][u8 kind][payload]`
+//! (kinds as on the holder data plane: 2 input from the phone; 10 snapshot, 11 output, 14 exited to it).
+//!
+//! What a phone may do is the explicit list in `phone_call`. Profiles go out without their command, arguments
+//! or environment (API keys live there), and files are only read where a session works.
+
+use super::{Daemon, agents};
+use crate::util;
+use anyhow::{Context, Result, anyhow, bail};
+use octomux_proto::control::{Activity, AgentKind, Notification, Session};
+use octomux_proto::{Frame, HolderEvent, HolderRequest, Kind, Role};
+use ring::rand::SecureRandom;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const PROTOCOL: u32 = 1;
+const DEFAULT_PORT: u16 = 47821;
+/// A pairing code works once, for this long.
+const PAIRING_TTL: u64 = 600;
+const CAPABILITIES: &[&str] = &["chat", "terminal", "approve", "git", "new_session", "push"];
+/// Same table as OctomuxKit's `PairingCode.table`: both screens show the same four.
+const EMOJI: [&str; 32] = ["🐙", "🌊", "🐚", "⚓", "🦀", "🐠", "🐳", "🦑", "🌙", "⭐", "🔥", "🍀", "🍋", "🍉", "🍒", "🌵",
+    "🎈", "🎲", "🎸", "🚀", "🚲", "⛵", "🏔", "🌈", "🔑", "🔔", "📦", "🧭", "🧩", "🪁", "🦉", "🐝"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Config {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_port")]
+    port: u16,
+    /// Where notifications for phones go (the push service holds the APNs key). Empty: no push.
+    #[serde(default = "default_push_url")]
+    push_url: String,
+    #[serde(default = "yes")]
+    notify_needs_input: bool,
+    #[serde(default = "yes")]
+    notify_done: bool,
+    #[serde(default = "yes")]
+    notify_error: bool,
+}
+
+fn default_port() -> u16 {
+    std::env::var("OCTOMUX_MOBILE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT)
+}
+fn default_push_url() -> String {
+    std::env::var("OCTOMUX_PUSH_URL").unwrap_or_else(|_| "https://push.octomux.dev/v1/push".into())
+}
+fn yes() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { enabled: false, port: default_port(), push_url: default_push_url(), notify_needs_input: true, notify_done: true, notify_error: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Device {
+    id: String,
+    name: String,
+    /// SHA-256 of the device's secret, hex. The secret itself is only on the phone.
+    secret_hash: String,
+    /// AES-256 key (base64) the phone opens its notifications with.
+    push_key: String,
+    #[serde(default)]
+    apns_token: Option<String>,
+    /// `sandbox` | `production`
+    #[serde(default)]
+    apns_env: Option<String>,
+    paired_at: u64,
+    #[serde(default)]
+    last_seen: u64,
+}
+
+struct Pairing {
+    token: String,
+    expires: u64,
+}
+
+struct Identity {
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    fingerprint: String,
+}
+
+enum Out {
+    Text(String),
+    Binary(Vec<u8>),
+    Close,
+}
+
+struct Conn {
+    device_id: String,
+    /// The session the phone has open (no push for it while it does).
+    viewing: Option<String>,
+    tx: Sender<Out>,
+}
+
+struct Running {
+    port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub struct Mobile {
+    cfg: Mutex<Option<Config>>,
+    devices: Mutex<Option<Vec<Device>>>,
+    pairing: Mutex<Option<Pairing>>,
+    identity: Mutex<Option<Arc<Identity>>>,
+    running: Mutex<Option<Running>>,
+    conns: Mutex<HashMap<u64, Conn>>,
+    next_conn: AtomicU64,
+    failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+fn random_bytes(n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    ring::rand::SystemRandom::new().fill(&mut b).expect("random");
+    b
+}
+
+fn b64url(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+}
+fn b64(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(s).ok()
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, b).as_ref().iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn same(a: &str, b: &str) -> bool {
+    // Constant time: how much of a secret matched must not show in how long the check took.
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub fn pairing_emoji(fp: &str, token: &str) -> Vec<&'static str> {
+    let h = ring::digest::digest(&ring::digest::SHA256, format!("{fp}:{token}").as_bytes());
+    h.as_ref()[..4].iter().map(|b| EMOJI[*b as usize % EMOJI.len()]).collect()
+}
+
+/// The Mac's name as people know it ("Anıl's MacBook Pro"), else its host name.
+pub fn host_name() -> String {
+    if let Ok(o) = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output() {
+        let n = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if o.status.success() && !n.is_empty() {
+            return n;
+        }
+    }
+    let mut buf = [0u8; 256];
+    unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    let n = String::from_utf8_lossy(&buf).trim_end_matches('\0').to_string();
+    n.trim_end_matches(".local").to_string()
+}
+
+/// IPv4 addresses a phone may reach the Mac at: the local network first, then VPN ranges (Tailscale's
+/// 100.64.0.0/10), loopback and link-local left out.
+pub fn addresses() -> Vec<String> {
+    let mut out: Vec<(u8, String)> = Vec::new();
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return vec![];
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET && ifa.ifa_flags & libc::IFF_UP as u32 != 0 {
+                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+                // Virtual machines' and containers' bridges: a phone can't reach those.
+                let virtual_if = ["bridge", "vmnet", "vboxnet", "docker", "veth", "awdl", "llw", "anpi", "ap"].iter().any(|p| name.starts_with(p));
+                if !ip.is_loopback() && !ip.is_link_local() && !virtual_if {
+                    let o = ip.octets();
+                    let vpn = o[0] == 100 && (64..128).contains(&o[1]);
+                    let rank = if name.starts_with("en") && !vpn { 0 } else if vpn { 1 } else { 2 };
+                    let s = ip.to_string();
+                    if !out.iter().any(|(_, x)| x == &s) {
+                        out.push((rank, s));
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out.sort_by_key(|(r, _)| *r);
+    out.into_iter().map(|(_, s)| s).collect()
+}
+
+impl Daemon {
+    fn mobile_dir(&self) -> PathBuf {
+        self.paths.home.join("mobile")
+    }
+
+    fn mobile_cfg(&self) -> Config {
+        let mut c = self.mobile.cfg.lock().unwrap();
+        if c.is_none() {
+            let loaded = std::fs::read(self.mobile_dir().join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            *c = Some(loaded.unwrap_or_default());
+        }
+        c.clone().unwrap()
+    }
+
+    fn save_mobile_cfg(&self, cfg: Config) -> Result<()> {
+        util::ensure_dir_0700(&self.mobile_dir())?;
+        write_private(&self.mobile_dir().join("config.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+        *self.mobile.cfg.lock().unwrap() = Some(cfg);
+        Ok(())
+    }
+
+    fn with_devices<T>(&self, f: impl FnOnce(&mut Vec<Device>) -> T, save: bool) -> T {
+        let mut g = self.mobile.devices.lock().unwrap();
+        if g.is_none() {
+            let loaded = std::fs::read(self.mobile_dir().join("devices.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            *g = Some(loaded.unwrap_or_default());
+        }
+        let list = g.as_mut().unwrap();
+        let out = f(list);
+        if save {
+            let _ = util::ensure_dir_0700(&self.mobile_dir());
+            if let Ok(b) = serde_json::to_vec_pretty(list) {
+                let _ = write_private(&self.mobile_dir().join("devices.json"), &b);
+            }
+        }
+        out
+    }
+
+    fn audit(&self, line: &str) {
+        let _ = util::ensure_dir_0700(&self.mobile_dir());
+        let path = self.mobile_dir().join("audit.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{} {line}", util::now_secs());
+        }
+        util::set_mode_0600(&path);
+    }
+
+    /// The Mac's TLS identity: made once (ECDSA P-256, self-signed) and kept in the data folder, 0600.
+    fn mobile_identity(&self) -> Result<Arc<Identity>> {
+        let mut g = self.mobile.identity.lock().unwrap();
+        if let Some(i) = g.as_ref() {
+            return Ok(i.clone());
+        }
+        let dir = self.mobile_dir();
+        util::ensure_dir_0700(&dir)?;
+        let (cp, kp) = (dir.join("identity.crt"), dir.join("identity.key"));
+        let (cert, key) = match (std::fs::read(&cp), std::fs::read(&kp)) {
+            (Ok(c), Ok(k)) if !c.is_empty() && !k.is_empty() => (c, k),
+            _ => {
+                let key = rcgen::KeyPair::generate()?;
+                let mut params = rcgen::CertificateParams::new(vec!["octomux.local".to_string()])?;
+                params.distinguished_name.push(rcgen::DnType::CommonName, format!("Octomux on {}", host_name()));
+                let cert = params.self_signed(&key)?;
+                let (c, k) = (cert.der().to_vec(), key.serialize_der());
+                write_private(&kp, &k)?;
+                write_private(&cp, &c)?;
+                (c, k)
+            }
+        };
+        let id = Arc::new(Identity { fingerprint: sha256_hex(&cert), cert, key });
+        *g = Some(id.clone());
+        Ok(id)
+    }
+
+    fn tls_config(&self) -> Result<Arc<rustls::ServerConfig>> {
+        let id = self.mobile_identity()?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(id.cert.clone())],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(id.key.clone())),
+            )?;
+        Ok(Arc::new(cfg))
+    }
+
+    /// At start: listen when phones are turned on.
+    pub(super) fn mobile_start(self: &Arc<Self>) {
+        if self.mobile_cfg().enabled {
+            if let Err(e) = self.mobile_listen() {
+                eprintln!("[mobile] not listening: {e:#}");
+            }
+        }
+    }
+
+    fn mobile_listen(self: &Arc<Self>) -> Result<()> {
+        let cfg = self.mobile_cfg();
+        let mut running = self.mobile.running.lock().unwrap();
+        if running.as_ref().is_some_and(|r| r.port == cfg.port) {
+            return Ok(());
+        }
+        if let Some(r) = running.take() {
+            stop_listener(r);
+        }
+        let tls = self.tls_config()?;
+        let listener = TcpListener::bind(("0.0.0.0", cfg.port)).with_context(|| format!("port {}", cfg.port))?;
+        let port = listener.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        *running = Some(Running { port, stop: stop.clone() });
+        eprintln!("[mobile] listening on port {port}");
+        let d = self.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let (d, tls) = (d.clone(), tls.clone());
+                std::thread::spawn(move || {
+                    let peer = stream.peer_addr().ok();
+                    if let Err(e) = d.serve_phone(stream, tls) {
+                        if std::env::var_os("OCTOMUX_TRACE_MOBILE").is_some() {
+                            eprintln!("[mobile] {peer:?}: {e:#}");
+                        }
+                    }
+                });
+            }
+        });
+        Ok(())
+    }
+
+    fn mobile_stop(&self) {
+        if let Some(r) = self.mobile.running.lock().unwrap().take() {
+            stop_listener(r);
+        }
+        for c in self.mobile.conns.lock().unwrap().values() {
+            let _ = c.tx.send(Out::Close);
+        }
+    }
+
+    // MARK: control methods (the Mac app, over the daemon socket)
+
+    pub(super) fn mobile_control(self: &Arc<Self>, method: &str, p: &Value) -> Result<Value> {
+        match method {
+            "mobile.status" => Ok(self.mobile_status()),
+            "mobile.enable" => {
+                let mut cfg = self.mobile_cfg();
+                cfg.enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                if let Some(port) = p.get("port").and_then(|v| v.as_u64()) {
+                    cfg.port = port as u16;
+                }
+                self.save_mobile_cfg(cfg.clone())?;
+                if cfg.enabled { self.mobile_listen()? } else { self.mobile_stop() }
+                self.emit("mobile", json!({}));
+                Ok(self.mobile_status())
+            }
+            "mobile.configure" => {
+                let mut cfg = self.mobile_cfg();
+                if let Some(u) = p.get("push_url").and_then(|v| v.as_str()) {
+                    cfg.push_url = u.trim().to_string();
+                }
+                for (k, f) in [("notify_needs_input", &mut cfg.notify_needs_input), ("notify_done", &mut cfg.notify_done), ("notify_error", &mut cfg.notify_error)] {
+                    if let Some(b) = p.get(k).and_then(|v| v.as_bool()) {
+                        *f = b;
+                    }
+                }
+                self.save_mobile_cfg(cfg)?;
+                self.emit("mobile", json!({}));
+                Ok(self.mobile_status())
+            }
+            "mobile.pair_start" => {
+                let mut cfg = self.mobile_cfg();
+                if !cfg.enabled {
+                    cfg.enabled = true;
+                    self.save_mobile_cfg(cfg)?;
+                }
+                self.mobile_listen()?;
+                let token = b64url(&random_bytes(16));
+                *self.mobile.pairing.lock().unwrap() = Some(Pairing { token, expires: util::now_secs() + PAIRING_TTL });
+                self.emit("mobile", json!({}));
+                Ok(self.mobile_status())
+            }
+            "mobile.pair_cancel" => {
+                *self.mobile.pairing.lock().unwrap() = None;
+                self.emit("mobile", json!({}));
+                Ok(self.mobile_status())
+            }
+            "mobile.revoke" => {
+                let id = p.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing param id"))?.to_string();
+                let gone = self.with_devices(|l| { let n = l.len(); l.retain(|d| d.id != id); n != l.len() }, true);
+                for c in self.mobile.conns.lock().unwrap().values().filter(|c| c.device_id == id) {
+                    let _ = c.tx.send(Out::Close);
+                }
+                if gone {
+                    self.audit(&format!("revoked {id}"));
+                }
+                self.emit("mobile", json!({}));
+                Ok(self.mobile_status())
+            }
+            // What the push service would get for a device (development: delivered by `xcrun simctl push`).
+            "mobile.push_preview" => {
+                let id = p.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+                let n = Notification {
+                    session_id: p.get("session_id").and_then(|v| v.as_str()).unwrap_or("").into(),
+                    project_id: p.get("project_id").and_then(|v| v.as_str()).unwrap_or("").into(),
+                    kind: p.get("kind").and_then(|v| v.as_str()).unwrap_or("needs_input").into(),
+                    title: p.get("title").and_then(|v| v.as_str()).unwrap_or("Claude needs input").into(),
+                    body: p.get("body").and_then(|v| v.as_str()).unwrap_or("").into(),
+                };
+                let dev = self.with_devices(|l| l.iter().find(|d| d.id == id || id.is_empty()).cloned(), false).ok_or_else(|| anyhow!("no such device"))?;
+                Ok(apns_payload(&seal(&n, &dev.push_key)?, &n.session_id))
+            }
+            _ => bail!("unknown method {method}"),
+        }
+    }
+
+    fn mobile_status(&self) -> Value {
+        let cfg = self.mobile_cfg();
+        let running = self.mobile.running.lock().unwrap().as_ref().map(|r| r.port);
+        let fp = self.mobile_identity().map(|i| i.fingerprint.clone()).unwrap_or_default();
+        let name = host_name();
+        let addrs = addresses();
+        let connected: Vec<String> = self.mobile.conns.lock().unwrap().values().map(|c| c.device_id.clone()).collect();
+        let devices: Vec<Value> = self.with_devices(|l| l.clone(), false).iter().map(|d| json!({
+            "id": d.id, "name": d.name, "paired_at": d.paired_at, "last_seen": d.last_seen,
+            "push": d.apns_token.is_some(), "connected": connected.contains(&d.id),
+        })).collect();
+        let pairing = {
+            let mut g = self.mobile.pairing.lock().unwrap();
+            if g.as_ref().is_some_and(|p| p.expires <= util::now_secs()) {
+                *g = None;
+            }
+            g.as_ref().map(|p| {
+                let link = json!({ "v": 1, "name": name, "fp": fp, "addrs": addrs, "port": running.unwrap_or(cfg.port), "token": p.token, "exp": p.expires });
+                let url = format!("octomux://pair?d={}", b64url(&serde_json::to_vec(&link).unwrap()));
+                json!({ "url": url, "emoji": pairing_emoji(&fp, &p.token), "expires_at": p.expires })
+            })
+        };
+        json!({
+            "enabled": cfg.enabled, "listening": running.is_some(), "port": running.unwrap_or(cfg.port), "fingerprint": fp,
+            "name": name, "addresses": addrs, "devices": devices, "pairing": pairing, "push_url": cfg.push_url,
+            "notify_needs_input": cfg.notify_needs_input, "notify_done": cfg.notify_done, "notify_error": cfg.notify_error,
+        })
+    }
+
+    // MARK: notifications
+
+    /// A notification the daemon made (an agent finished, needs input, stopped on an error): to every paired
+    /// phone with push, except one that has that session open right now.
+    pub(super) fn mobile_notify(&self, n: &Notification) {
+        let cfg = self.mobile_cfg();
+        let wanted = match n.kind.as_str() {
+            "needs_input" => cfg.notify_needs_input,
+            "done" => cfg.notify_done,
+            "error" => cfg.notify_error,
+            _ => false,
+        };
+        if !wanted || cfg.push_url.is_empty() {
+            return;
+        }
+        let watching: Vec<String> = self.mobile.conns.lock().unwrap().values()
+            .filter(|c| c.viewing.as_deref() == Some(n.session_id.as_str())).map(|c| c.device_id.clone()).collect();
+        let targets: Vec<Device> = self.with_devices(|l| l.iter().filter(|d| d.apns_token.is_some() && !watching.contains(&d.id)).cloned().collect(), false);
+        for dev in targets {
+            let Ok(payload) = seal(n, &dev.push_key) else { continue };
+            let body = json!({ "token": dev.apns_token, "env": dev.apns_env.clone().unwrap_or_else(|| "production".into()),
+                "payload": payload, "collapse_id": n.session_id });
+            let url = cfg.push_url.clone();
+            std::thread::spawn(move || {
+                let r = ureq::post(&url).timeout(Duration::from_secs(10)).send_json(body);
+                if let Err(e) = r {
+                    eprintln!("[mobile] push failed: {e}");
+                }
+            });
+        }
+    }
+
+    // MARK: phone connections
+
+    fn serve_phone(self: &Arc<Self>, tcp: TcpStream, tls: Arc<rustls::ServerConfig>) -> Result<()> {
+        let peer: SocketAddr = tcp.peer_addr()?;
+        if self.blocked(peer.ip()) {
+            bail!("too many failed attempts");
+        }
+        tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let conn = rustls::ServerConnection::new(tls)?;
+        let stream = rustls::StreamOwned::new(conn, tcp);
+        let mut ws = tungstenite::accept(stream).map_err(|e| anyhow!("handshake: {e}"))?;
+        ws.get_ref().sock.set_read_timeout(Some(Duration::from_millis(15)))?;
+
+        let (tx, rx) = channel::<Out>();
+        let conn_id = self.mobile.next_conn.fetch_add(1, Ordering::SeqCst);
+        let mut session = PhoneConn { d: self.clone(), conn_id, device: None, tx: tx.clone(), streams: HashMap::new(), next_stream: Arc::new(AtomicU32::new(1)), peer: peer.ip() };
+        let mut last_rx = Instant::now();
+        let mut last_ping = Instant::now();
+        let r = (|| -> Result<()> {
+            loop {
+                match ws.read() {
+                    Ok(tungstenite::Message::Text(t)) => {
+                        last_rx = Instant::now();
+                        if let Some(reply) = session.on_text(&t) {
+                            ws.send(tungstenite::Message::Text(reply))?;
+                        }
+                        if session.device.is_none() && session.failed() {
+                            return Ok(());
+                        }
+                    }
+                    Ok(tungstenite::Message::Binary(b)) => {
+                        last_rx = Instant::now();
+                        session.on_binary(&b);
+                    }
+                    Ok(tungstenite::Message::Close(_)) => return Ok(()),
+                    Ok(_) => last_rx = Instant::now(),
+                    Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                if session.device.is_none() && last_rx.elapsed() > Duration::from_secs(15) {
+                    bail!("no auth");
+                }
+                let mut wrote = false;
+                while let Ok(o) = rx.try_recv() {
+                    match o {
+                        Out::Text(t) => ws.write(tungstenite::Message::Text(t))?,
+                        Out::Binary(b) => ws.write(tungstenite::Message::Binary(b))?,
+                        Out::Close => {
+                            let _ = ws.close(None);
+                            let _ = ws.flush();
+                            return Ok(());
+                        }
+                    }
+                    wrote = true;
+                }
+                if last_ping.elapsed() > Duration::from_secs(15) {
+                    ws.write(tungstenite::Message::Ping(Vec::new()))?;
+                    last_ping = Instant::now();
+                    wrote = true;
+                }
+                if wrote {
+                    match ws.flush() {
+                        Ok(()) => {}
+                        Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                if last_rx.elapsed() > Duration::from_secs(45) {
+                    bail!("phone went quiet");
+                }
+            }
+        })();
+        session.close();
+        r
+    }
+
+    fn blocked(&self, ip: IpAddr) -> bool {
+        let f = self.mobile.failures.lock().unwrap();
+        f.get(&ip).is_some_and(|(n, t)| *n >= 10 && t.elapsed() < Duration::from_secs(600))
+    }
+
+    fn failed_attempt(&self, ip: IpAddr, what: &str) {
+        let mut f = self.mobile.failures.lock().unwrap();
+        let e = f.entry(ip).or_insert((0, Instant::now()));
+        if e.1.elapsed() > Duration::from_secs(600) {
+            *e = (0, Instant::now());
+        }
+        e.0 += 1;
+        e.1 = Instant::now();
+        drop(f);
+        self.audit(&format!("failed {what} from {ip}"));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    /// What the phone lists: workspaces, projects, profiles (name and kind only), sessions and usage.
+    fn phone_state(&self) -> Value {
+        fn pick(v: Value, keys: &[&str]) -> Value {
+            let mut m = serde_json::Map::new();
+            if let Value::Object(o) = v {
+                for k in keys {
+                    if let Some(x) = o.get(*k) {
+                        m.insert((*k).to_string(), x.clone());
+                    }
+                }
+            }
+            Value::Object(m)
+        }
+        let st = self.state.lock().unwrap();
+        fn ser<T: Serialize>(x: &T) -> Value {
+            serde_json::to_value(x).unwrap_or_default()
+        }
+        let workspaces: Vec<Value> = st.workspaces.iter().map(|w| pick(ser(w), &["id", "name", "color", "sort"])).collect();
+        let projects: Vec<Value> = st.projects.iter().map(|p| pick(ser(p), &["id", "workspace_id", "name", "path", "color", "sort", "archived"])).collect();
+        let profiles: Vec<Value> = st.profiles.iter().map(|p| pick(ser(p), &["id", "name", "icon", "kind", "enabled", "pinned", "sort"])).collect();
+        let sessions: Vec<Value> = st.sessions.iter().map(|s| pick(ser(s), &["id", "project_id", "kind", "profile_id", "title", "custom_title", "cwd", "state",
+            "activity", "unread", "last_activity_at", "worktree", "agent_title", "agent_app", "first_prompt", "placement"])).collect();
+        let usage: Vec<Value> = st.usage.iter().map(|u| pick(ser(u), &["profile_id", "window", "used_percent", "resets_at"])).collect();
+        json!({ "host": { "name": host_name(), "home": util::home_dir() }, "workspaces": workspaces, "projects": projects,
+            "profiles": profiles, "sessions": sessions, "usage": usage })
+    }
+
+    fn session_copy(&self, id: &str) -> Result<Session> {
+        self.state.lock().unwrap().sessions.iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow!("no such session"))
+    }
+
+    /// The folder a session works in: its worktree, else its project's folder, else its own.
+    fn session_folder(&self, s: &Session) -> String {
+        if let Some(w) = &s.worktree {
+            return w.clone();
+        }
+        let st = self.state.lock().unwrap();
+        st.projects.iter().find(|p| p.id == s.project_id).map(|p| p.path.clone()).unwrap_or_else(|| s.cwd.clone())
+    }
+
+    /// The session's transcript: the one the daemon follows (hooks, a running Codex's rollout), else the
+    /// agent's conversation file where its profile keeps them.
+    fn transcript_for(&self, s: &Session) -> Option<PathBuf> {
+        if let Some(p) = &s.transcript_path {
+            if Path::new(p).exists() {
+                return Some(PathBuf::from(p));
+            }
+        }
+        let prof = { self.state.lock().unwrap().profiles.iter().find(|p| Some(&p.id) == s.profile_id.as_ref()).cloned() }?;
+        let id = s.agent_session_id.clone().unwrap_or_default();
+        let env = |k: &str| prof.env.get(k).map(|v| PathBuf::from(util::expand_tilde(v)));
+        match prof.kind {
+            AgentKind::Antigravity if !id.is_empty() => {
+                let f = util::home_dir().join(format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl"));
+                f.exists().then_some(f)
+            }
+            AgentKind::Claude if !id.is_empty() => {
+                let projects = env("CLAUDE_CONFIG_DIR").unwrap_or_else(|| util::home_dir().join(".claude")).join("projects");
+                std::fs::read_dir(projects).ok()?.flatten().map(|d| d.path().join(format!("{id}.jsonl"))).find(|f| f.exists())
+            }
+            AgentKind::Codex => {
+                let home = env("CODEX_HOME").unwrap_or_else(|| util::home_dir().join(".codex"));
+                agents::find_rollout(&home, &id, &s.cwd, s.created_at).map(PathBuf::from)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn stop_listener(r: Running) {
+    r.stop.store(true, Ordering::SeqCst);
+    // Wake the accept loop so it sees the flag.
+    let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], r.port)), Duration::from_millis(300));
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(bytes)?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// `nonce(12) || ciphertext || tag(16)`, base64: OctomuxKit's `PushCrypto.open` reads it.
+fn seal(n: &Notification, key_b64: &str) -> Result<String> {
+    use ring::aead;
+    let key = b64_decode(key_b64).filter(|k| k.len() == 32).ok_or_else(|| anyhow!("bad push key"))?;
+    let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &key).map_err(|_| anyhow!("key"))?);
+    let nonce_bytes: [u8; 12] = random_bytes(12).try_into().unwrap();
+    let mut buf = serde_json::to_vec(n)?;
+    key.seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce_bytes), aead::Aad::empty(), &mut buf).map_err(|_| anyhow!("seal"))?;
+    let mut out = nonce_bytes.to_vec();
+    out.extend_from_slice(&buf);
+    Ok(b64(&out))
+}
+
+/// The APNs payload the push service sends: a placeholder the phone's notification extension replaces with
+/// the opened content.
+fn apns_payload(sealed: &str, session_id: &str) -> Value {
+    json!({ "aps": { "alert": { "title": "Octomux", "body": "An agent needs you" }, "sound": "default", "mutable-content": 1,
+        "thread-id": session_id }, "e": sealed })
+}
+
+/// One connected phone.
+struct PhoneConn {
+    d: Arc<Daemon>,
+    conn_id: u64,
+    device: Option<String>,
+    tx: Sender<Out>,
+    streams: HashMap<u32, Arc<Mutex<UnixStream>>>,
+    next_stream: Arc<AtomicU32>,
+    peer: IpAddr,
+}
+
+impl PhoneConn {
+    fn failed(&self) -> bool {
+        self.d.blocked(self.peer)
+    }
+
+    fn close(&mut self) {
+        self.d.mobile.conns.lock().unwrap().remove(&self.conn_id);
+        for (_, s) in self.streams.drain() {
+            let _ = s.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn on_text(&mut self, text: &str) -> Option<String> {
+        let req: Value = match serde_json::from_str(text) {
+            Ok(v) => v,
+            Err(_) => return Some(json!({ "id": 0, "error": "bad request" }).to_string()),
+        };
+        let id = req.get("id").cloned().unwrap_or(json!(0));
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+        let r = if self.device.is_none() { self.unauthenticated(&method, &params) } else { self.call(&method, &params) };
+        Some(match r {
+            Ok(v) => json!({ "id": id, "result": v }).to_string(),
+            Err(e) => json!({ "id": id, "error": format!("{e:#}") }).to_string(),
+        })
+    }
+
+    fn welcome(&self, device_id: &str) -> Value {
+        json!({ "version": PROTOCOL, "capabilities": CAPABILITIES, "device_id": device_id,
+            "host": { "name": host_name(), "home": util::home_dir() } })
+    }
+
+    fn register(&mut self, device_id: &str) {
+        self.device = Some(device_id.to_string());
+        self.d.mobile.conns.lock().unwrap().insert(self.conn_id, Conn { device_id: device_id.to_string(), viewing: None, tx: self.tx.clone() });
+        let now = util::now_secs();
+        self.d.with_devices(|l| if let Some(dev) = l.iter_mut().find(|x| x.id == device_id) { dev.last_seen = now }, true);
+        self.d.emit("mobile", json!({}));
+    }
+
+    fn unauthenticated(&mut self, method: &str, p: &Value) -> Result<Value> {
+        let s = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        match method {
+            "pair" => {
+                let token = s("token");
+                let ok = {
+                    let mut g = self.d.mobile.pairing.lock().unwrap();
+                    let ok = g.as_ref().is_some_and(|x| x.expires > util::now_secs() && same(&x.token, &token));
+                    if ok {
+                        *g = None; // one use
+                    }
+                    ok
+                };
+                if !ok {
+                    self.d.failed_attempt(self.peer, "pair");
+                    bail!("this pairing code is not valid any more: show a new one on the Mac");
+                }
+                let secret = b64url(&random_bytes(32));
+                let push_key = b64(&random_bytes(32));
+                let name = { let n = s("name"); if n.is_empty() { "iPhone".to_string() } else { n.chars().take(60).collect() } };
+                let dev = Device { id: util::short_id(), name: name.clone(), secret_hash: sha256_hex(secret.as_bytes()), push_key: push_key.clone(),
+                    apns_token: None, apns_env: None, paired_at: util::now_secs(), last_seen: util::now_secs() };
+                let id = dev.id.clone();
+                self.d.with_devices(|l| l.push(dev), true);
+                self.d.audit(&format!("paired {id} ({name}) from {}", self.peer));
+                self.register(&id);
+                let mut w = self.welcome(&id);
+                w["secret"] = json!(secret);
+                w["push_key"] = json!(push_key);
+                Ok(w)
+            }
+            "auth" => {
+                let (id, secret) = (s("device_id"), s("secret"));
+                let hash = sha256_hex(secret.as_bytes());
+                let ok = self.d.with_devices(|l| l.iter().any(|d| d.id == id && same(&d.secret_hash, &hash)), false);
+                if !ok {
+                    self.d.failed_attempt(self.peer, "auth");
+                    bail!("not paired");
+                }
+                self.register(&id);
+                Ok(self.welcome(&id))
+            }
+            _ => bail!("not paired"),
+        }
+    }
+
+    fn call(&mut self, method: &str, p: &Value) -> Result<Value> {
+        let d = self.d.clone();
+        let s = |k: &str| p.get(k).and_then(|v| v.as_str()).map(String::from);
+        let req = |k: &str| s(k).ok_or_else(|| anyhow!("missing param {k}"));
+        match method {
+            "ping" => Ok(json!({ "ok": true })),
+            "subscribe" => {
+                self.start_state_feed();
+                Ok(d.phone_state())
+            }
+            "view" => {
+                let v = s("session_id");
+                if let Some(c) = d.mobile.conns.lock().unwrap().get_mut(&self.conn_id) {
+                    c.viewing = v;
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "push.register" => {
+                let token = req("token")?;
+                if token.len() > 400 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+                    bail!("bad token");
+                }
+                let env = if s("env").as_deref() == Some("sandbox") { "sandbox" } else { "production" };
+                let me = self.device.clone().unwrap();
+                d.with_devices(|l| if let Some(dev) = l.iter_mut().find(|x| x.id == me) { dev.apns_token = Some(token); dev.apns_env = Some(env.into()) }, true);
+                d.emit("mobile", json!({}));
+                Ok(json!({ "ok": true }))
+            }
+            "session.create" => {
+                let project_id = req("project_id")?;
+                let mut params = json!({ "project_id": project_id, "placement": "tab", "cols": 120, "rows": 36 });
+                if let Some(pid) = s("profile_id") {
+                    params["profile_id"] = json!(pid);
+                }
+                if let Some(prompt) = s("prompt").filter(|t| !t.trim().is_empty()) {
+                    params["prompt"] = json!(prompt);
+                }
+                if let Some(branch) = s("branch").map(|b| b.trim().to_string()).filter(|b| !b.is_empty()) {
+                    let root = { d.state.lock().unwrap().projects.iter().find(|x| x.id == project_id).map(|x| x.path.clone()) }
+                        .ok_or_else(|| anyhow!("no such project"))?;
+                    params["worktree"] = json!(create_worktree(&root, &branch)?);
+                }
+                d.dispatch("session.create", &params)
+            }
+            "session.stop" | "session.restart" | "session.mark_read" => {
+                let id = req("id")?;
+                d.session_copy(&id)?;
+                d.dispatch(method, &json!({ "id": id }))
+            }
+            "session.rename" => {
+                let id = req("id")?;
+                d.dispatch("session.rename", &json!({ "id": id, "title": s("title").unwrap_or_default() }))
+            }
+            // A message to the agent: typed as the Mac app types it (a paste, then Enter).
+            "session.send" => {
+                let id = req("id")?;
+                let text = req("text")?;
+                d.session_copy(&id)?;
+                d.type_text(&id, &text)?;
+                Ok(json!({ "ok": true }))
+            }
+            // Answering a prompt: the keys you would press, one by one (a TUI reads each as its own key). With
+            // `when_waiting`, only while the agent still waits (a late tap must not land on the next prompt).
+            "session.keys" => {
+                let id = req("id")?;
+                let s0 = d.session_copy(&id)?;
+                if p.get("when_waiting").and_then(|v| v.as_bool()) == Some(true) && s0.activity != Activity::NeedsInput {
+                    bail!("the agent is not waiting any more");
+                }
+                let keys: Vec<String> = p.get("keys").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                if keys.is_empty() || keys.len() > 16 || keys.iter().any(|k| k.len() > 16) {
+                    bail!("bad keys");
+                }
+                let mut c = crate::holder::HolderClient::connect(&d.paths, &id, Role::Control, 0, 0)?;
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    c.send(&Frame::new(Kind::Input, k.as_bytes().to_vec()))?;
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "transcript.read" => {
+                let id = req("id")?;
+                let sess = d.session_copy(&id)?;
+                let Some(path) = d.transcript_for(&sess) else { return Ok(json!({ "path": null })) };
+                let offset = p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                let max = p.get("max").and_then(|v| v.as_u64()).unwrap_or(1 << 20).min(4 << 20);
+                read_chunk(&path, offset, max)
+            }
+            "git.status" => {
+                let sess = d.session_copy(&req("id")?)?;
+                git_status(&d.session_folder(&sess))
+            }
+            "git.diff" => {
+                let sess = d.session_copy(&req("id")?)?;
+                git_diff(&d.session_folder(&sess), &req("path")?)
+            }
+            "term.attach" => {
+                let id = req("id")?;
+                d.session_copy(&id)?;
+                let stream = self.next_stream.fetch_add(1, Ordering::SeqCst);
+                let sock = self.attach_holder(&id, stream)?;
+                self.streams.insert(stream, sock);
+                Ok(json!({ "stream": stream }))
+            }
+            "term.detach" => {
+                let stream = p.get("stream").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                if let Some(s) = self.streams.remove(&stream) {
+                    let _ = s.lock().unwrap().shutdown(std::net::Shutdown::Both);
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "notifications.list" => d.dispatch("notifications.list", &json!({ "limit": 50 })),
+            _ => bail!("unknown method {method}"),
+        }
+    }
+
+    /// State to the phone: the whole list on each change, at most four times a second.
+    fn start_state_feed(&self) {
+        let d = self.d.clone();
+        let out = self.tx.clone();
+        let (tx, rx): (Sender<String>, Receiver<String>) = channel();
+        d.subs.lock().unwrap().push(tx);
+        std::thread::spawn(move || {
+            let mut last = Instant::now() - Duration::from_secs(1);
+            while let Ok(line) = rx.recv() {
+                let mut lines = vec![line];
+                let mut state = false;
+                loop {
+                    for l in lines.drain(..) {
+                        let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+                        match v.get("event").and_then(|e| e.as_str()) {
+                            Some("state") => state = true,
+                            Some("notify") => {
+                                if out.send(Out::Text(json!({ "event": "notify", "data": v["data"] }).to_string())).is_err() {
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !state || last.elapsed() >= Duration::from_millis(250) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250).saturating_sub(last.elapsed()));
+                    lines.extend(rx.try_iter());
+                }
+                if state {
+                    last = Instant::now();
+                    if out.send(Out::Text(json!({ "event": "state", "data": d.phone_state() }).to_string())).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// A terminal stream: the holder's screen and live output, drawn on the phone at the session's own size.
+    fn attach_holder(&self, id: &str, stream: u32) -> Result<Arc<Mutex<UnixStream>>> {
+        let path = self.d.paths.holder_socket(id);
+        let hello = |role: Role| -> Result<UnixStream> {
+            let mut s = UnixStream::connect(&path).context("the session is not running")?;
+            Frame::json(Kind::Hello, &octomux_proto::Hello { version: octomux_proto::PROTOCOL_VERSION, role, cols: 0, rows: 0 }).write_to(&mut s)?;
+            Ok(s)
+        };
+        let mut sock = hello(Role::View)?;
+        // A holder started by an older build doesn't know viewers and hangs up: attach without a size instead.
+        sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let first = Frame::read_from(&mut sock);
+        let (sock, first) = match first {
+            Ok(Some(f)) => (sock, Some(f)),
+            _ => {
+                let mut s = hello(Role::Attach)?;
+                s.set_read_timeout(Some(Duration::from_secs(3)))?;
+                Frame::json(Kind::Request, &HolderRequest::Info).write_to(&mut s)?;
+                (s, None)
+            }
+        };
+        sock.set_read_timeout(None)?;
+        let writer = Arc::new(Mutex::new(sock.try_clone()?));
+        let out = self.tx.clone();
+        let mut reader = sock;
+        std::thread::spawn(move || {
+            let bin = |kind: u8, payload: &[u8]| {
+                let mut b = Vec::with_capacity(payload.len() + 5);
+                b.extend_from_slice(&stream.to_be_bytes());
+                b.push(kind);
+                b.extend_from_slice(payload);
+                Out::Binary(b)
+            };
+            let event = |name: &str, data: Value| Out::Text(json!({ "event": name, "data": data }).to_string());
+            let mut pending = first;
+            loop {
+                let f = match pending.take() {
+                    Some(f) => f,
+                    None => match Frame::read_from(&mut reader) {
+                        Ok(Some(f)) => f,
+                        _ => break,
+                    },
+                };
+                let msg = match f.kind {
+                    Kind::Snapshot | Kind::Output => bin(f.kind as u8, &f.payload),
+                    Kind::Event => match f.parse_json::<HolderEvent>() {
+                        Ok(HolderEvent::Resized { cols, rows }) => event("term.resized", json!({ "stream": stream, "cols": cols, "rows": rows })),
+                        _ => continue,
+                    },
+                    Kind::Response => {
+                        let info: Value = f.parse_json().unwrap_or_default();
+                        match (info["cols"].as_u64(), info["rows"].as_u64()) {
+                            (Some(c), Some(r)) => event("term.resized", json!({ "stream": stream, "cols": c, "rows": r })),
+                            _ => continue,
+                        }
+                    }
+                    Kind::Exited => event("term.exited", json!({ "stream": stream })),
+                    _ => continue,
+                };
+                if out.send(msg).is_err() {
+                    return;
+                }
+            }
+            let _ = out.send(event("term.closed", json!({ "stream": stream })));
+        });
+        Ok(writer)
+    }
+
+    fn on_binary(&mut self, b: &[u8]) {
+        if self.device.is_none() || b.len() < 5 {
+            return;
+        }
+        let stream = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        if b[4] != Kind::Input as u8 {
+            return;
+        }
+        if let Some(s) = self.streams.get(&stream) {
+            let _ = Frame::new(Kind::Input, b[5..].to_vec()).write_to(&mut *s.lock().unwrap());
+        }
+    }
+}
+
+fn read_chunk(path: &Path, offset: u64, max: u64) -> Result<Value> {
+    use std::io::Seek;
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let start = if offset > size { 0 } else { offset };
+    f.seek(std::io::SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    f.take(max).read_to_end(&mut buf)?;
+    // Whole lines only, so a line is never split between two reads (a line longer than `max` goes whole).
+    if (start + buf.len() as u64) < size {
+        if let Some(nl) = buf.iter().rposition(|b| *b == b'\n') {
+            buf.truncate(nl + 1);
+        }
+    }
+    Ok(json!({ "path": path, "size": size, "reset": offset > size, "text": String::from_utf8_lossy(&buf), "next_offset": start + buf.len() as u64 }))
+}
+
+fn git(dir: &str, args: &[&str]) -> Result<std::process::Output> {
+    Ok(std::process::Command::new("git").arg("-C").arg(dir).args(args).stdin(std::process::Stdio::null()).output()?)
+}
+
+fn git_status(dir: &str) -> Result<Value> {
+    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+    if !top.status.success() {
+        return Ok(json!({ "root": dir, "branch": "", "files": [] }));
+    }
+    let root = String::from_utf8_lossy(&top.stdout).trim().to_string();
+    let branch = String::from_utf8_lossy(&git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])?.stdout).trim().to_string();
+    let mut counts: HashMap<String, (Option<u64>, Option<u64>)> = HashMap::new();
+    for line in String::from_utf8_lossy(&git(&root, &["diff", "HEAD", "--numstat"])?.stdout).lines() {
+        let mut it = line.splitn(3, '\t');
+        let (a, r, p) = (it.next(), it.next(), it.next());
+        if let (Some(a), Some(r), Some(p)) = (a, r, p) {
+            counts.insert(p.to_string(), (a.parse().ok(), r.parse().ok()));
+        }
+    }
+    let status = git(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    let raw = String::from_utf8_lossy(&status.stdout).into_owned();
+    let mut files = Vec::new();
+    let mut parts = raw.split('\0');
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (xy, path) = (&entry[..2], entry[3..].to_string());
+        if xy.starts_with('R') || xy.starts_with('C') {
+            parts.next(); // the old name
+        }
+        let code = if xy == "??" { "?".to_string() } else { xy.trim().chars().next().unwrap_or('M').to_string() };
+        let (added, removed) = match counts.get(&path) {
+            Some(c) => *c,
+            None if code == "?" => (std::fs::read(Path::new(&root).join(&path)).ok().filter(|b| b.len() < 2_000_000 && !b.contains(&0)).map(|b| b.iter().filter(|c| **c == b'\n').count() as u64), Some(0)),
+            None => (None, None),
+        };
+        files.push(json!({ "path": path, "status": code, "added": added, "removed": removed }));
+        if files.len() >= 500 {
+            break;
+        }
+    }
+    Ok(json!({ "root": root, "branch": branch, "files": files }))
+}
+
+fn git_diff(dir: &str, path: &str) -> Result<Value> {
+    if path.starts_with('/') || path.split('/').any(|c| c == "..") || path.contains('\0') {
+        bail!("bad path");
+    }
+    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = String::from_utf8_lossy(&top.stdout).trim().to_string();
+    if root.is_empty() {
+        bail!("not a git folder");
+    }
+    let tracked = git(&root, &["ls-files", "--error-unmatch", "--", path])?.status.success();
+    let out = if tracked {
+        git(&root, &["diff", "HEAD", "--no-color", "--", path])?
+    } else {
+        git(&root, &["diff", "--no-color", "--no-index", "--", "/dev/null", path])?
+    };
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let truncated = text.len() > 400_000;
+    if truncated {
+        let mut cut = 400_000;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
+    Ok(json!({ "path": path, "diff": text, "truncated": truncated }))
+}
+
+/// A new branch in a new worktree next to the project, where the Mac app puts them:
+/// `<parent>/<repo>.worktrees/<branch-slug>` (an existing branch is checked out there instead).
+fn create_worktree(project: &str, branch: &str) -> Result<String> {
+    if branch.starts_with('-') || branch.contains("..") || branch.contains(' ') {
+        bail!("bad branch name");
+    }
+    let slug: String = branch.replace('/', "-").chars().filter(|c| c.is_alphanumeric() || "-_.".contains(*c)).collect();
+    let p = Path::new(project);
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = p.parent().unwrap_or(p).join(format!("{name}.worktrees")).join(slug);
+    let path_s = path.to_string_lossy().into_owned();
+    let exists = git(project, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])?.status.success();
+    let out = if exists { git(project, &["worktree", "add", &path_s, branch])? } else { git(project, &["worktree", "add", "-b", branch, &path_s])? };
+    if !out.status.success() {
+        bail!("git worktree add: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(path_s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emoji_match_the_phone() {
+        // OctomuxKit's KitTests checks the same pair.
+        assert_eq!(pairing_emoji("ab12", "tok"), vec!["🌈", "🌊", "🍀", "🌵"]);
+        assert_ne!(pairing_emoji("ab12", "tok"), pairing_emoji("ab12", "tok2"));
+    }
+
+    #[test]
+    fn sealed_push_has_nonce_and_tag() {
+        let key = b64(&[7u8; 32]);
+        let n = Notification { session_id: "s".into(), project_id: "p".into(), kind: "done".into(), title: "t".into(), body: "b".into() };
+        let a = b64_decode(&seal(&n, &key).unwrap()).unwrap();
+        assert_eq!(a.len(), 12 + serde_json::to_vec(&n).unwrap().len() + 16);
+        assert_ne!(seal(&n, &key).unwrap(), seal(&n, &key).unwrap(), "fresh nonce each time");
+    }
+
+    #[test]
+    fn diff_paths_stay_inside() {
+        assert!(git_diff("/tmp", "../etc/passwd").is_err());
+        assert!(git_diff("/tmp", "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn chunks_end_on_a_line() {
+        let dir = std::env::temp_dir().join(format!("octomux-mobile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.jsonl");
+        std::fs::write(&f, "aaaa\nbbbb\ncc").unwrap();
+        let r = read_chunk(&f, 0, 7).unwrap();
+        assert_eq!(r["text"], "aaaa\n");
+        assert_eq!(r["next_offset"], 5);
+        let r = read_chunk(&f, 5, 100).unwrap();
+        assert_eq!(r["text"], "bbbb\ncc");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

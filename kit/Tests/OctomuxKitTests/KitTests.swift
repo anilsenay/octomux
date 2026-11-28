@@ -35,7 +35,7 @@ final class KitTests: XCTestCase {
         XCTAssertEqual(PairingLink.parse(l.url), l)
         XCTAssertEqual(l.emoji.count, 4)
         // Same inputs as mobile.rs's test: both sides must agree.
-        XCTAssertEqual(PairingCode.emoji(fp: "ab12", token: "tok"), PairingCode.emoji(fp: "ab12", token: "tok"))
+        XCTAssertEqual(PairingCode.emoji(fp: "ab12", token: "tok"), ["🌈", "🌊", "🍀", "🌵"])
         XCTAssertNil(PairingLink.parse("https://example.com"))
     }
 

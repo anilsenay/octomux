@@ -53,13 +53,87 @@ elif not resumed:
 print(f"{G}⏺{N} Done. The holder now captures the main screen before the alt screen.\n")
 print(f"{D}(type a message; this fake echoes it){N}")
 status("blocked" if os.environ.get("FAKE_CLAUDE_PENDING") == "1" and not resumed else "done")
-for line in sys.stdin:
+
+import select, termios, tty
+fd = sys.stdin.fileno()
+
+def read_line():
+    buf = b""
+    while True:
+        b = os.read(fd, 1024)
+        if not b:
+            return None
+        buf += b
+        if b"\n" in buf or b"\r" in buf:
+            return buf.decode(errors="ignore")
+
+def read_key():
+    b = os.read(fd, 1)
+    if b == b"\x1b":
+        if select.select([fd], [], [], 0.05)[0]:
+            return "\x1b" + os.read(fd, 2).decode(errors="ignore")
+        return "ESC"
+    return b.decode(errors="ignore")
+
+def ask_permission(target):
+    """A message with "edit" in it: the agent asks to edit a file, as Claude's permission menu (arrows, Enter, Esc)."""
+    tid = "perm-" + uuid.uuid4().hex[:8]
+    w({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "text", "text": "I'll update the pairing window."},
+        {"type": "tool_use", "id": tid, "name": "Edit", "input": {"file_path": target, "old_string": "// TODO pairing",
+            "new_string": "pub struct PairingWindow {\n    token: [u8; 16],\n    expires: Instant,\n}"}}]}})
+    options = ["Yes", "Yes, allow all edits during this session (shift+tab)", "No, and tell Claude what to do differently (esc)"]
+    sel = 0
+    def draw():
+        sys.stdout.write("\x1b[2K\r")
+        print(f"{O}⏺ Update{N}({target})\n\n Do you want to make this edit to {os.path.basename(target)}?")
+        for i, o in enumerate(options):
+            print(f" {B}❯ {i + 1}. {o}{N}" if i == sel else f"   {i + 1}. {o}")
+        sys.stdout.flush()
+    draw()
+    sys.stdout.write("\x1b]7501;state=blocked:kind=permission:app=fake-claude\x07"); sys.stdout.flush()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    try:
+        while True:
+            k = read_key()
+            if k in ("\x1b[B", "\x1b[A"):
+                sel = min(sel + 1, 2) if k == "\x1b[B" else max(sel - 1, 0)
+                sys.stdout.write("\x1b[3A")
+                for i, o in enumerate(options):
+                    sys.stdout.write("\x1b[2K" + (f" {B}❯ {i + 1}. {o}{N}" if i == sel else f"   {i + 1}. {o}") + "\n")
+                sys.stdout.flush()
+            elif k in ("\r", "\n"): break
+            elif k == "ESC": sel = 2; break
+            elif k in ("1", "2", "3"): sel = int(k) - 1; break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    status("working")
+    if sel < 2:
+        w({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "Updated " + target + " with 4 additions and 1 removal"}]}})
+        time.sleep(0.4)
+        reply = "Done: the pairing window is in place (" + ("allowed for this session" if sel == 1 else "approved") + ")."
+    else:
+        w({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True,
+            "content": "The user doesn't want to proceed with this tool use. The tool use was rejected."}]}})
+        reply = "Understood, I left the file as it was."
+    w({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})
+    print(f"{G}⏺{N} {reply}")
+    status("done")
+
+while True:
+    line = read_line()
+    if line is None:
+        break
     text = re.sub(r"\x1b\[20[01]~", "", line).strip()
     if not text:
         continue
     status("working")
     w({"type": "user", "message": {"role": "user", "content": text}})
     time.sleep(0.6)
+    if "edit" in text.lower():
+        ask_permission(os.path.join(os.getcwd(), "src/pair.rs"))
+        continue
     reply = f"Echo from the fake agent: **{text}**"
     w({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})
     print(f"{G}⏺{N} {reply}")
