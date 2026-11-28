@@ -6,17 +6,7 @@ import SwiftUI
 // waits for (a permission or a question, answerable from the card as the keys you would press), the steps of
 // its turn and the files it changed.
 
-/// What an agent's transcript says right now.
-struct AgentDigest: Equatable {
-    enum Pending: Equatable {
-        case permission(String)                 // "Bash(git push)"
-        case question(String, [String])         // text, option labels
-    }
-    var summary = ""
-    var pending: Pending?
-    var steps = ""
-    var files: [String] = []
-}
+// AgentDigest (what a transcript says, what the agent waits for) is in OctomuxKit.
 
 /// Follows the transcripts of the agents the home shows (one reader each, dropped when the home closes).
 final class AgentDigests: ObservableObject {
@@ -57,52 +47,16 @@ final class AgentDigests: ObservableObject {
         if out != digests { digests = out }
     }
 
-    static func digest(_ items: [ChatItem], waiting: Bool) -> AgentDigest {
-        var d = AgentDigest()
-        let start = (items.lastIndex { $0.kind == .user }).map { $0 + 1 } ?? 0
-        let turn = start < items.count ? Array(items[start...]) : []
-        if let a = items.last(where: { $0.kind == .assistant }) {
-            // One plain line: markdown marks out.
-            var one = a.text.replacingOccurrences(of: "\n", with: " ")
-            for m in ["**", "__", "`", "### ", "## ", "# "] { one = one.replacingOccurrences(of: m, with: "") }
-            one = one.trimmingCharacters(in: .whitespaces)
-            d.summary = one.count > 220 ? String(one.prefix(219)) + "…" : one
-        }
-        let tools = turn.filter { $0.kind == .tool }
-        var reads = 0, edits = Set<String>(), runs = 0
-        for t in tools {
-            switch t.tool {
-            case "Read", "Grep", "Glob", "LS": reads += 1
-            case "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch":
-                edits.insert(t.detail)
-            case "Bash", "shell", "exec_command": runs += 1
-            default: break
-            }
-        }
-        d.steps = [reads > 0 ? "Read \(reads) file\(reads == 1 ? "" : "s")" : nil, edits.isEmpty ? nil : "Edited \(edits.count) file\(edits.count == 1 ? "" : "s")",
-                   runs > 0 ? "Ran \(runs) command\(runs == 1 ? "" : "s")" : nil].compactMap { $0 }.joined(separator: " · ")
-        d.files = edits.map { ($0 as NSString).lastPathComponent }.sorted()
-        if waiting, let t = items.last(where: { $0.kind == .tool }), t.result == nil {
-            if t.tool == "AskUserQuestion", let data = t.input.data(using: .utf8),
-               let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let q = (o["questions"] as? [[String: Any]])?.first, let text = q["question"] as? String {
-                let opts = (q["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
-                d.pending = .question(text, opts)
-            } else {
-                d.pending = .permission(t.detail.isEmpty ? t.tool : "\(t.tool)(\(t.detail))")
-            }
-        }
-        return d
-    }
+    static func digest(_ items: [ChatItem], waiting: Bool) -> AgentDigest { AgentDigest.make(items, waiting: waiting) }
 
     /// Answers the agent's question or permission prompt as the keys you would press in its terminal.
     static func answer(_ sessionId: String, option i: Int) {
         guard AppModel.shared.session(sessionId)?.activity == .needsInput else { return }
-        keys(sessionId, Array(repeating: "\u{1b}[B", count: i) + ["\r"])
+        keys(sessionId, AgentDigest.keys(option: i))
     }
     static func deny(_ sessionId: String) {
         guard AppModel.shared.session(sessionId)?.activity == .needsInput else { return }
-        keys(sessionId, ["\u{1b}"])
+        keys(sessionId, AgentDigest.denyKeys)
     }
     private static func keys(_ id: String, _ seq: [String]) {
         let c = AppModel.shared.client(for: id)

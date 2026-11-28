@@ -1,0 +1,61 @@
+import XCTest
+@testable import OctomuxKit
+
+final class KitTests: XCTestCase {
+    private func line(_ o: [String: Any]) -> Data {
+        try! JSONSerialization.data(withJSONObject: o) + Data([0x0A])
+    }
+
+    func testClaudeTranscriptAndPendingPermission() {
+        let p = TranscriptParser(home: "/Users/me")
+        p.feed(line(["type": "user", "message": ["role": "user", "content": "fix it"]]))
+        p.feed(line(["type": "assistant", "message": ["role": "assistant", "content": [
+            ["type": "text", "text": "Looking."],
+            ["type": "tool_use", "id": "t1", "name": "Edit", "input": ["file_path": "/Users/me/x/a.rs"]]]]]))
+        XCTAssertEqual(p.items.map(\.kind), [.user, .assistant, .tool])
+        XCTAssertEqual(p.items[2].detail, "~/x/a.rs")
+        let d = AgentDigest.make(p.items, waiting: true)
+        XCTAssertEqual(d.pending, .permission("Edit(~/x/a.rs)"))
+        XCTAssertEqual(d.pendingToolId, p.items[2].id)
+        p.feed(line(["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": "t1", "content": "ok"]]]]))
+        XCTAssertEqual(p.items[2].result, "ok")
+        XCTAssertNil(AgentDigest.make(p.items, waiting: true).pending)
+    }
+
+    func testPartialLinesWait() {
+        let p = TranscriptParser()
+        let l = line(["type": "user", "message": ["role": "user", "content": "hi"]])
+        XCTAssertFalse(p.feed(l.prefix(10)))
+        XCTAssertTrue(p.feed(l.dropFirst(10)))
+        XCTAssertEqual(p.items.first?.text, "hi")
+    }
+
+    func testPairingLinkRoundTripAndEmoji() {
+        let l = PairingLink(name: "Mac", fp: "ab12", addrs: ["192.168.1.2"], port: 47321, token: "tok", exp: 99)
+        XCTAssertEqual(PairingLink.parse(l.url), l)
+        XCTAssertEqual(l.emoji.count, 4)
+        // Same inputs as mobile.rs's test: both sides must agree.
+        XCTAssertEqual(PairingCode.emoji(fp: "ab12", token: "tok"), PairingCode.emoji(fp: "ab12", token: "tok"))
+        XCTAssertNil(PairingLink.parse("https://example.com"))
+    }
+
+    func testPushSealOpen() {
+        let key = Data((0..<32).map { UInt8($0) })
+        let n = MNotification(sessionId: "s1", projectId: "p1", kind: "needs_input", title: "Claude needs input", body: "Edit a.rs?")
+        let b = PushCrypto.seal(n, key: key)!
+        XCTAssertEqual(PushCrypto.open(b, key: key), n)
+        XCTAssertNil(PushCrypto.open(b, key: Data(repeating: 1, count: 32)))
+    }
+
+    func testAnswerKeys() {
+        XCTAssertEqual(AgentDigest.keys(option: 0), ["\r"])
+        XCTAssertEqual(AgentDigest.keys(option: 2), ["\u{1b}[B", "\u{1b}[B", "\r"])
+    }
+
+    func testStateDecodes() throws {
+        let json = ##"{"host":{"name":"Mac","home":"/Users/me"},"workspaces":[{"id":"w","name":"Personal","color":"#fff","sort":0}],"projects":[{"id":"p","workspace_id":"w","name":"octomux","path":"/x","color":"#f00","sort":0,"archived":false}],"profiles":[{"id":"c","name":"Claude","icon":"claude","kind":"claude","enabled":true,"pinned":true,"sort":0}],"sessions":[{"id":"s","project_id":"p","kind":"agent","profile_id":"c","title":"Claude","custom_title":"","cwd":"/x","state":"running","activity":"needs_input","unread":true,"last_activity_at":5,"placement":"tab"}],"usage":[{"profile_id":"c","window":"five_hour","used_percent":42.5,"resets_at":100}]}"##
+        let s = try MobileJSON.decoder.decode(MState.self, from: Data(json.utf8))
+        XCTAssertEqual(s.sessions.first?.activity, .needsInput)
+        XCTAssertEqual(s.usage.first?.usedPercent, 42.5)
+    }
+}

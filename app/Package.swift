@@ -7,12 +7,14 @@ let package = Package(
     dependencies: [
         // Auto-update (appcast + EdDSA-signed archives). Our own UI drives it (Updater.swift).
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.6.4"),
+        // Shared with Octomux for iPhone: transcript reader, agent digest, phone protocol types.
+        .package(path: "../kit"),
     ],
     targets: [
         .binaryTarget(name: "GhosttyKit", path: "Frameworks/GhosttyKit.xcframework"),
         .executableTarget(
             name: "Octomux",
-            dependencies: ["GhosttyKit", .product(name: "Sparkle", package: "Sparkle")],
+            dependencies: ["GhosttyKit", .product(name: "Sparkle", package: "Sparkle"), .product(name: "OctomuxKit", package: "kit")],
             path: "Sources/Octomux",
             swiftSettings: [.unsafeFlags(["-Onone"], .when(configuration: .debug))],
             linkerSettings: [
