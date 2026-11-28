@@ -64,7 +64,9 @@ struct Config {
 }
 
 fn default_port() -> u16 {
-    std::env::var("OCTOMUX_MOBILE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT)
+    // Octomux Dev listens next to an installed Octomux, so on the next port.
+    let base = if octomux_proto::is_dev_variant() { DEFAULT_PORT + 1 } else { DEFAULT_PORT };
+    std::env::var("OCTOMUX_MOBILE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(base)
 }
 fn default_push_url() -> String {
     std::env::var("OCTOMUX_PUSH_URL").unwrap_or_else(|_| "https://push.octomux.dev/v1/push".into())
