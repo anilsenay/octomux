@@ -121,20 +121,26 @@ def ask_permission(target):
     print(f"{G}⏺{N} {reply}")
     status("done")
 
-while True:
-    line = read_line()
-    if line is None:
-        break
-    text = re.sub(r"\x1b\[20[01]~", "", line).strip()
-    if not text:
-        continue
+def handle(text):
     status("working")
     w({"type": "user", "message": {"role": "user", "content": text}})
     time.sleep(0.6)
     if "edit" in text.lower():
         ask_permission(os.path.join(os.getcwd(), "src/pair.rs"))
-        continue
+        return
     reply = f"Echo from the fake agent: **{text}**"
     w({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})
     print(f"{G}⏺{N} {reply}")
     status("done")
+
+# A first message on the command line (as Claude takes it): the last argument, after a flag's value.
+if len(args) >= 2 and not args[-1].startswith("-") and not args[-2].startswith("-") and not resumed:
+    handle(args[-1])
+
+while True:
+    line = read_line()
+    if line is None:
+        break
+    text = re.sub(r"\x1b\[20[01]~", "", line).strip()
+    if text:
+        handle(text)
