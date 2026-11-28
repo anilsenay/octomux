@@ -132,6 +132,17 @@ public struct MNotification: Codable, Equatable, Sendable {
     public var kind: String
     public var title: String
     public var body: String
+    /// In a push: what the agent waits for. `question` (prompt = its text, options = its answers) or `permission`
+    /// (prompt = "Bash(git status)").
+    public var promptKind: String?
+    public var prompt: String?
+    public var options: [String]?
+
+    public init(sessionId: String, projectId: String, kind: String, title: String, body: String,
+                promptKind: String? = nil, prompt: String? = nil, options: [String]? = nil) {
+        (self.sessionId, self.projectId, self.kind, self.title, self.body) = (sessionId, projectId, kind, title, body)
+        (self.promptKind, self.prompt, self.options) = (promptKind, prompt, options)
+    }
 }
 
 /// A changed file in a session's folder (`git.status`).

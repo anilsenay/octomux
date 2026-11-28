@@ -468,7 +468,14 @@ impl Daemon {
                     body: p.get("body").and_then(|v| v.as_str()).unwrap_or("").into(),
                 };
                 let dev = self.with_devices(|l| l.iter().find(|d| d.id == id || id.is_empty()).cloned(), false).ok_or_else(|| anyhow!("no such device"))?;
-                Ok(apns_payload(&seal(&n, &dev.push_key)?, &n.session_id))
+                // A prompt to show, for testing: `{"prompt": {"kind": "question", "text": "…", "options": […]}}`.
+                // Else what the session's agent waits for now, read as a real notification reads it.
+                let prompt = p.get("prompt").map(|q| PendingPrompt {
+                    kind: q["kind"].as_str().unwrap_or("permission").into(),
+                    text: q["text"].as_str().unwrap_or("").into(),
+                    options: q["options"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+                }).or_else(|| self.session_copy(&n.session_id).ok().and_then(|s| self.transcript_for(&s)).and_then(|t| pending_prompt(&t)));
+                Ok(apns_payload(&seal(&phone_notification(&n, prompt.as_ref()), &dev.push_key)?, &n.session_id))
             }
             _ => bail!("unknown method {method}"),
         }
@@ -528,22 +535,35 @@ impl Daemon {
         if !stale.is_empty() {
             self.with_devices(|l| for d in l.iter_mut() { if d.apns_token.as_ref().is_some_and(|t| stale.contains(t)) { d.apns_token = None } }, true);
         }
+        // What the agent waits for (its question and answers, or the tool it wants to run), read from the end of its
+        // transcript on the sending thread: the phone shows it and offers the answers on the notification.
+        let transcript = if n.kind == "needs_input" { self.session_copy(&n.session_id).ok().and_then(|s| self.transcript_for(&s)) } else { None };
         let watching: Vec<String> = self.mobile.conns.lock().unwrap().values()
             .filter(|c| c.viewing.as_deref() == Some(n.session_id.as_str())).map(|c| c.device_id.clone()).collect();
         let targets: Vec<Device> = self.with_devices(|l| l.iter().filter(|d| d.apns_token.is_some() && !watching.contains(&d.id)).cloned().collect(), false);
-        for dev in targets {
-            let Ok(payload) = seal(n, &dev.push_key) else { continue };
-            let body = json!({ "token": dev.apns_token, "env": dev.apns_env.clone().unwrap_or_else(|| "production".into()),
-                "payload": payload, "collapse_id": n.session_id });
-            let url = cfg.push_url.clone();
-            let stale = self.mobile.stale_tokens.clone();
-            let token = dev.apns_token.clone().unwrap_or_default();
-            std::thread::spawn(move || match ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build().post(&url).send_json(body) {
-                Ok(_) => {}
-                Err(ureq::Error::Status(410, _)) => stale.lock().unwrap().push(token),
-                Err(e) => eprintln!("[mobile] push failed: {e}"),
-            });
+        if targets.is_empty() {
+            return;
         }
+        let (n, url, stale) = (n.clone(), cfg.push_url.clone(), self.mobile.stale_tokens.clone());
+        std::thread::spawn(move || {
+            let prompt = transcript.and_then(|p| {
+                std::thread::sleep(Duration::from_millis(300)); // the transcript line can trail the status by a moment
+                pending_prompt(&p)
+            });
+            let body = phone_notification(&n, prompt.as_ref());
+            let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build();
+            for dev in targets {
+                let Ok(payload) = seal(&body, &dev.push_key) else { continue };
+                let token = dev.apns_token.clone().unwrap_or_default();
+                let req = json!({ "token": token, "env": dev.apns_env.clone().unwrap_or_else(|| "production".into()),
+                    "payload": payload, "collapse_id": n.session_id });
+                match agent.post(&url).send_json(req) {
+                    Ok(_) => {}
+                    Err(ureq::Error::Status(410, _)) => stale.lock().unwrap().push(token),
+                    Err(e) => eprintln!("[mobile] push failed: {e}"),
+                }
+            }
+        });
     }
 
     // MARK: phone connections
@@ -787,8 +807,64 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// What an agent waits for, read from the end of its (Claude) transcript: its newest tool call without a result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingPrompt {
+    /// `question` (AskUserQuestion: `text` and its answers) or `permission` (`text` = "Bash(git status)").
+    pub kind: String,
+    pub text: String,
+    pub options: Vec<String>,
+}
+
+pub fn pending_prompt(path: &Path) -> Option<PendingPrompt> {
+    use std::io::Seek;
+    let mut f = std::fs::File::open(path).ok()?;
+    let size = f.metadata().ok()?.len();
+    f.seek(std::io::SeekFrom::Start(size.saturating_sub(256 * 1024))).ok()?;
+    let mut text = String::new();
+    f.read_to_string(&mut text).ok();
+    let mut calls: Vec<(String, String, Value)> = Vec::new();
+    let mut done = std::collections::HashSet::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(parts) = v.pointer("/message/content").and_then(|c| c.as_array()) else { continue };
+        for p in parts {
+            match p.get("type").and_then(|t| t.as_str()) {
+                Some("tool_use") => calls.push((
+                    p["id"].as_str().unwrap_or("").to_string(),
+                    p["name"].as_str().unwrap_or("Tool").to_string(),
+                    p.get("input").cloned().unwrap_or_default(),
+                )),
+                Some("tool_result") => { done.insert(p["tool_use_id"].as_str().unwrap_or("").to_string()); }
+                _ => {}
+            }
+        }
+    }
+    let (_, name, input) = calls.into_iter().rev().find(|(id, _, _)| !done.contains(id))?;
+    if name == "AskUserQuestion" {
+        let q = input.pointer("/questions/0")?;
+        let options = q["options"].as_array().map(|a| a.iter().filter_map(|o| o["label"].as_str().map(String::from)).collect()).unwrap_or_default();
+        return Some(PendingPrompt { kind: "question".into(), text: q["question"].as_str()?.to_string(), options });
+    }
+    let detail = ["command", "file_path", "pattern", "url", "path", "description"].iter()
+        .find_map(|k| input[*k].as_str()).map(|d| d.lines().next().unwrap_or("").chars().take(120).collect::<String>()).unwrap_or_default();
+    let text = if detail.is_empty() { name } else { format!("{name}({})", detail.replace(&util::home_dir().to_string_lossy().to_string(), "~")) };
+    Some(PendingPrompt { kind: "permission".into(), text, options: vec![] })
+}
+
+/// The notification as the phone gets it: with what the agent waits for, when known.
+fn phone_notification(n: &Notification, p: Option<&PendingPrompt>) -> Value {
+    let mut v = serde_json::to_value(n).unwrap_or_default();
+    if let Some(p) = p {
+        v["prompt_kind"] = json!(p.kind);
+        v["prompt"] = json!(p.text);
+        v["options"] = json!(p.options);
+    }
+    v
+}
+
 /// `nonce(12) || ciphertext || tag(16)`, base64: OctomuxKit's `PushCrypto.open` reads it.
-fn seal(n: &Notification, key_b64: &str) -> Result<String> {
+fn seal(n: &impl Serialize, key_b64: &str) -> Result<String> {
     use ring::aead;
     let key = b64_decode(key_b64).filter(|k| k.len() == 32).ok_or_else(|| anyhow!("bad push key"))?;
     let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &key).map_err(|_| anyhow!("key"))?);
@@ -1401,6 +1477,24 @@ mod tests {
         assert!(git_diff(&d, ".env").is_err(), "ignored file");
         assert!(git_diff(&d, "a.txt").unwrap()["diff"].as_str().unwrap().contains("+hello"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_prompt_from_the_transcript() {
+        let dir = std::env::temp_dir().join(format!("octomux-mobile-pp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.jsonl");
+        let line = |v: Value| serde_json::to_string(&v).unwrap() + "\n";
+        let mut t = line(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"ls"}}]}}));
+        t += &line(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]}}));
+        t += &line(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"AskUserQuestion","input":{"questions":[{"question":"Which one?","options":[{"label":"A"},{"label":"B"},{"label":"C"}]}]}}]}}));
+        std::fs::write(&f, &t).unwrap();
+        assert_eq!(pending_prompt(&f), Some(PendingPrompt { kind: "question".into(), text: "Which one?".into(), options: vec!["A".into(), "B".into(), "C".into()] }));
+        t += &line(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"A"}]}}));
+        t += &line(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"c","name":"Bash","input":{"command":"git status\nmore"}}]}}));
+        std::fs::write(&f, &t).unwrap();
+        assert_eq!(pending_prompt(&f).unwrap().text, "Bash(git status)");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
