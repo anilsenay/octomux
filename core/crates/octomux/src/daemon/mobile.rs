@@ -23,7 +23,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,8 +31,16 @@ pub const PROTOCOL: u32 = 1;
 const DEFAULT_PORT: u16 = 47821;
 /// A pairing code works once, for this long.
 const PAIRING_TTL: u64 = 600;
-/// Phone connections at once (each a thread; a phone uses one).
+/// Phone connections at once (each a thread; a phone uses one), and of those not paired or signed in yet.
 const MAX_CONNECTIONS: u32 = 32;
+const MAX_UNAUTHENTICATED: u32 = 8;
+/// A connection must pair or sign in this soon after it opens (TLS and WebSocket handshakes included).
+const AUTH_DEADLINE: Duration = Duration::from_secs(10);
+/// Largest message a phone may send (terminal input and requests are small).
+const MAX_INCOMING: usize = 1 << 20;
+/// Messages queued for one phone; a phone that stops reading is cut off when they fill up.
+const OUT_QUEUE: usize = 4096;
+const MAX_STREAMS: usize = 8;
 const CAPABILITIES: &[&str] = &["chat", "terminal", "approve", "git", "new_session", "push"];
 /// Same table as OctomuxKit's `PairingCode.table`: both screens show the same four.
 const EMOJI: [&str; 32] = ["🐙", "🌊", "🐚", "⚓", "🦀", "🐠", "🐳", "🦑", "🌙", "⭐", "🔥", "🍀", "🍋", "🍉", "🍒", "🌵",
@@ -110,7 +118,7 @@ struct Conn {
     device_id: String,
     /// The session the phone has open (no push for it while it does).
     viewing: Option<String>,
-    tx: Sender<Out>,
+    tx: SyncSender<Out>,
 }
 
 struct Running {
@@ -127,6 +135,7 @@ pub struct Mobile {
     running: Mutex<Option<Running>>,
     conns: Mutex<HashMap<u64, Conn>>,
     next_conn: AtomicU64,
+    unauthenticated: AtomicU32,
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     /// Device tokens the push service said are gone (the app was deleted): dropped at the next notification.
     stale_tokens: Arc<Mutex<Vec<String>>>,
@@ -276,7 +285,8 @@ impl Daemon {
             _ => {
                 let key = rcgen::KeyPair::generate()?;
                 let mut params = rcgen::CertificateParams::new(vec!["octomux.local".to_string()])?;
-                params.distinguished_name.push(rcgen::DnType::CommonName, format!("Octomux on {}", host_name()));
+                // A plain name: the certificate is visible to anyone who connects, the Mac's name needn't be.
+                params.distinguished_name.push(rcgen::DnType::CommonName, "Octomux");
                 let cert = params.self_signed(&key)?;
                 let (c, k) = (cert.der().to_vec(), key.serialize_der());
                 write_private(&kp, &k)?;
@@ -360,7 +370,7 @@ impl Daemon {
             stop_listener(r);
         }
         for c in self.mobile.conns.lock().unwrap().values() {
-            let _ = c.tx.send(Out::Close);
+            let _ = c.tx.try_send(Out::Close);
         }
     }
 
@@ -415,7 +425,7 @@ impl Daemon {
                 let id = p.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing param id"))?.to_string();
                 let gone = self.with_devices(|l| { let n = l.len(); l.retain(|d| d.id != id); n != l.len() }, true);
                 for c in self.mobile.conns.lock().unwrap().values().filter(|c| c.device_id == id) {
-                    let _ = c.tx.send(Out::Close);
+                    let _ = c.tx.try_send(Out::Close);
                 }
                 if gone {
                     self.audit(&format!("revoked {id}"));
@@ -498,7 +508,7 @@ impl Daemon {
             let url = cfg.push_url.clone();
             let stale = self.mobile.stale_tokens.clone();
             let token = dev.apns_token.clone().unwrap_or_default();
-            std::thread::spawn(move || match ureq::post(&url).timeout(Duration::from_secs(10)).send_json(body) {
+            std::thread::spawn(move || match ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build().post(&url).send_json(body) {
                 Ok(_) => {}
                 Err(ureq::Error::Status(410, _)) => stale.lock().unwrap().push(token),
                 Err(e) => eprintln!("[mobile] push failed: {e}"),
@@ -513,16 +523,53 @@ impl Daemon {
         if self.blocked(peer.ip()) {
             bail!("too many failed attempts");
         }
+        // Not signed in yet: counted apart, few at a time, and given a fixed time to sign in that nothing extends.
+        if self.mobile.unauthenticated.fetch_add(1, Ordering::SeqCst) >= MAX_UNAUTHENTICATED {
+            self.mobile.unauthenticated.fetch_sub(1, Ordering::SeqCst);
+            bail!("too many connections waiting to sign in");
+        }
+        let counted = Arc::new(AtomicBool::new(true));
+        let uncount = |d: &Daemon, c: &AtomicBool| if c.swap(false, Ordering::SeqCst) { d.mobile.unauthenticated.fetch_sub(1, Ordering::SeqCst); };
+        let started = Instant::now();
+        // The handshakes read with a per-read timeout; a watchdog bounds them as a whole (a byte every few seconds
+        // would otherwise hold the connection for ever).
+        let handshaking = Arc::new(AtomicBool::new(true));
+        {
+            let (h, t) = (handshaking.clone(), tcp.try_clone()?);
+            std::thread::spawn(move || {
+                std::thread::sleep(AUTH_DEADLINE);
+                if h.load(Ordering::SeqCst) {
+                    let _ = t.shutdown(std::net::Shutdown::Both);
+                }
+            });
+        }
         tcp.set_nodelay(true)?;
-        tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
         let conn = rustls::ServerConnection::new(tls)?;
         let stream = rustls::StreamOwned::new(conn, tcp);
-        let mut ws = tungstenite::accept(stream).map_err(|e| anyhow!("handshake: {e}"))?;
+        let config = tungstenite::protocol::WebSocketConfig {
+            max_message_size: Some(MAX_INCOMING),
+            max_frame_size: Some(MAX_INCOMING),
+            max_write_buffer_size: 64 << 20,
+            ..Default::default()
+        };
+        let hs = tungstenite::accept_with_config(stream, Some(config));
+        handshaking.store(false, Ordering::SeqCst);
+        let mut ws = match hs {
+            Ok(ws) => ws,
+            Err(e) => {
+                uncount(self, &counted);
+                bail!("handshake: {e}");
+            }
+        };
         ws.get_ref().sock.set_read_timeout(Some(Duration::from_millis(15)))?;
 
-        let (tx, rx) = channel::<Out>();
+        let (tx, rx) = sync_channel::<Out>(OUT_QUEUE);
+        let overloaded = Arc::new(AtomicBool::new(false));
         let conn_id = self.mobile.next_conn.fetch_add(1, Ordering::SeqCst);
-        let mut session = PhoneConn { d: self.clone(), conn_id, device: None, tx: tx.clone(), streams: HashMap::new(), next_stream: Arc::new(AtomicU32::new(1)), peer: peer.ip() };
+        let mut session = PhoneConn { d: self.clone(), conn_id, device: None, tx: tx.clone(), streams: HashMap::new(),
+            next_stream: Arc::new(AtomicU32::new(1)), peer: peer.ip(), overloaded: overloaded.clone(), subscribed: false };
         let mut last_rx = Instant::now();
         let mut last_ping = Instant::now();
         let r = (|| -> Result<()> {
@@ -533,11 +580,16 @@ impl Daemon {
                         if let Some(reply) = session.on_text(&t) {
                             ws.send(tungstenite::Message::Text(reply))?;
                         }
-                        if session.device.is_none() && session.failed() {
+                        // Before signing in, one try per connection: anything but a good `pair` / `auth` ends it.
+                        if session.device.is_none() {
                             return Ok(());
                         }
+                        uncount(self, &counted);
                     }
                     Ok(tungstenite::Message::Binary(b)) => {
+                        if session.device.is_none() {
+                            return Ok(());
+                        }
                         last_rx = Instant::now();
                         session.on_binary(&b);
                     }
@@ -546,8 +598,11 @@ impl Daemon {
                     Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
                     Err(e) => return Err(e.into()),
                 }
-                if session.device.is_none() && last_rx.elapsed() > Duration::from_secs(15) {
+                if session.device.is_none() && started.elapsed() > AUTH_DEADLINE {
                     bail!("no auth");
+                }
+                if overloaded.load(Ordering::SeqCst) {
+                    bail!("the phone isn't reading");
                 }
                 let mut wrote = false;
                 while let Ok(o) = rx.try_recv() {
@@ -580,6 +635,7 @@ impl Daemon {
             }
         })();
         session.close();
+        uncount(self, &counted);
         r
     }
 
@@ -712,17 +768,29 @@ struct PhoneConn {
     d: Arc<Daemon>,
     conn_id: u64,
     device: Option<String>,
-    tx: Sender<Out>,
+    tx: SyncSender<Out>,
     streams: HashMap<u32, Arc<Mutex<UnixStream>>>,
     next_stream: Arc<AtomicU32>,
     peer: IpAddr,
+    /// Set when the outgoing queue filled up: the connection is closed.
+    overloaded: Arc<AtomicBool>,
+    subscribed: bool,
+}
+
+/// Queues a message for the phone. False when the connection is gone or the phone stopped reading (then marked
+/// overloaded, which closes it).
+fn push_out(tx: &SyncSender<Out>, overloaded: &AtomicBool, o: Out) -> bool {
+    match tx.try_send(o) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            overloaded.store(true, Ordering::SeqCst);
+            false
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
 }
 
 impl PhoneConn {
-    fn failed(&self) -> bool {
-        self.d.blocked(self.peer)
-    }
-
     fn close(&mut self) {
         self.d.mobile.conns.lock().unwrap().remove(&self.conn_id);
         for (_, s) in self.streams.drain() {
@@ -753,6 +821,11 @@ impl PhoneConn {
     fn register(&mut self, device_id: &str) {
         self.device = Some(device_id.to_string());
         self.d.mobile.conns.lock().unwrap().insert(self.conn_id, Conn { device_id: device_id.to_string(), viewing: None, tx: self.tx.clone() });
+        // A revoke that ran between the check and the line above found no connection to close: check again.
+        if !self.d.with_devices(|l| l.iter().any(|d| d.id == device_id), false) {
+            self.device = None;
+            return;
+        }
         let now = util::now_secs();
         self.d.with_devices(|l| if let Some(dev) = l.iter_mut().find(|x| x.id == device_id) { dev.last_seen = now }, true);
         self.d.emit("mobile", json!({}));
@@ -777,7 +850,7 @@ impl PhoneConn {
                 }
                 let secret = b64url(&random_bytes(32));
                 let push_key = b64(&random_bytes(32));
-                let name = { let n = s("name"); if n.is_empty() { "iPhone".to_string() } else { n.chars().take(60).collect() } };
+                let name = { let n: String = s("name").chars().filter(|c| !c.is_control()).take(60).collect(); if n.trim().is_empty() { "iPhone".to_string() } else { n } };
                 let dev = Device { id: util::short_id(), name: name.clone(), secret_hash: sha256_hex(secret.as_bytes()), push_key: push_key.clone(),
                     apns_token: None, apns_env: None, paired_at: util::now_secs(), last_seen: util::now_secs() };
                 let id = dev.id.clone();
@@ -798,20 +871,34 @@ impl PhoneConn {
                     bail!("not paired");
                 }
                 self.register(&id);
+                if self.device.is_none() {
+                    bail!("not paired");
+                }
                 Ok(self.welcome(&id))
             }
-            _ => bail!("not paired"),
+            _ => {
+                self.d.failed_attempt(self.peer, "request before signing in");
+                bail!("not paired")
+            }
         }
     }
 
     fn call(&mut self, method: &str, p: &Value) -> Result<Value> {
         let d = self.d.clone();
+        let me = self.device.clone().unwrap_or_default();
+        if !d.with_devices(|l| l.iter().any(|x| x.id == me), false) {
+            let _ = self.tx.try_send(Out::Close);
+            bail!("not paired");
+        }
         let s = |k: &str| p.get(k).and_then(|v| v.as_str()).map(String::from);
         let req = |k: &str| s(k).ok_or_else(|| anyhow!("missing param {k}"));
         match method {
             "ping" => Ok(json!({ "ok": true })),
             "subscribe" => {
-                self.start_state_feed();
+                if !self.subscribed {
+                    self.subscribed = true;
+                    self.start_state_feed();
+                }
                 Ok(d.phone_state())
             }
             "view" => {
@@ -910,6 +997,9 @@ impl PhoneConn {
             "term.attach" => {
                 let id = req("id")?;
                 d.session_copy(&id)?;
+                if self.streams.len() >= MAX_STREAMS {
+                    bail!("too many terminals open");
+                }
                 let stream = self.next_stream.fetch_add(1, Ordering::SeqCst);
                 let sock = self.attach_holder(&id, stream)?;
                 self.streams.insert(stream, sock);
@@ -931,6 +1021,7 @@ impl PhoneConn {
     fn start_state_feed(&self) {
         let d = self.d.clone();
         let out = self.tx.clone();
+        let over = self.overloaded.clone();
         let (tx, rx): (Sender<String>, Receiver<String>) = channel();
         d.subs.lock().unwrap().push(tx);
         std::thread::spawn(move || {
@@ -944,7 +1035,7 @@ impl PhoneConn {
                         match v.get("event").and_then(|e| e.as_str()) {
                             Some("state") => state = true,
                             Some("notify") => {
-                                if out.send(Out::Text(json!({ "event": "notify", "data": v["data"] }).to_string())).is_err() {
+                                if !push_out(&out, &over, Out::Text(json!({ "event": "notify", "data": v["data"] }).to_string())) {
                                     return;
                                 }
                             }
@@ -959,7 +1050,7 @@ impl PhoneConn {
                 }
                 if state {
                     last = Instant::now();
-                    if out.send(Out::Text(json!({ "event": "state", "data": d.phone_state() }).to_string())).is_err() {
+                    if !push_out(&out, &over, Out::Text(json!({ "event": "state", "data": d.phone_state() }).to_string())) {
                         return;
                     }
                 }
@@ -991,6 +1082,7 @@ impl PhoneConn {
         sock.set_read_timeout(None)?;
         let writer = Arc::new(Mutex::new(sock.try_clone()?));
         let out = self.tx.clone();
+        let over = self.overloaded.clone();
         let mut reader = sock;
         std::thread::spawn(move || {
             let bin = |kind: u8, payload: &[u8]| {
@@ -1026,11 +1118,11 @@ impl PhoneConn {
                     Kind::Exited => event("term.exited", json!({ "stream": stream })),
                     _ => continue,
                 };
-                if out.send(msg).is_err() {
+                if !push_out(&out, &over, msg) {
                     return;
                 }
             }
-            let _ = out.send(event("term.closed", json!({ "stream": stream })));
+            push_out(&out, &over, event("term.closed", json!({ "stream": stream })));
         });
         Ok(writer)
     }
@@ -1100,7 +1192,7 @@ fn git_status(dir: &str) -> Result<Value> {
         let code = if xy == "??" { "?".to_string() } else { xy.trim().chars().next().unwrap_or('M').to_string() };
         let (added, removed) = match counts.get(&path) {
             Some(c) => *c,
-            None if code == "?" => (std::fs::read(Path::new(&root).join(&path)).ok().filter(|b| b.len() < 2_000_000 && !b.contains(&0)).map(|b| b.iter().filter(|c| **c == b'\n').count() as u64), Some(0)),
+            None if code == "?" && inside(&root, &path) => (std::fs::read(Path::new(&root).join(&path)).ok().filter(|b| b.len() < 2_000_000 && !b.contains(&0)).map(|b| b.iter().filter(|c| **c == b'\n').count() as u64), Some(0)),
             None => (None, None),
         };
         files.push(json!({ "path": path, "status": code, "added": added, "removed": removed }));
@@ -1109,6 +1201,12 @@ fn git_status(dir: &str) -> Result<Value> {
         }
     }
     Ok(json!({ "root": root, "branch": branch, "files": files }))
+}
+
+/// True when `rel` resolves (symlinks followed) to a regular file inside `root`.
+fn inside(root: &str, rel: &str) -> bool {
+    let (Ok(r), Ok(f)) = (std::fs::canonicalize(root), std::fs::canonicalize(Path::new(root).join(rel))) else { return false };
+    f.starts_with(&r) && f.is_file() && !std::fs::symlink_metadata(Path::new(root).join(rel)).map(|m| m.file_type().is_symlink()).unwrap_or(true)
 }
 
 fn git_diff(dir: &str, path: &str) -> Result<Value> {
@@ -1120,11 +1218,23 @@ fn git_diff(dir: &str, path: &str) -> Result<Value> {
     if root.is_empty() {
         bail!("not a git folder");
     }
+    // Only a file that is really inside the folder (a symlink could point anywhere) and that git lists as
+    // changed (not an ignored `.env`).
+    // (A deleted file is read from git itself.)
+    let exists = std::fs::symlink_metadata(Path::new(&root).join(path)).is_ok();
+    if exists && !inside(&root, path) {
+        bail!("not in this folder");
+    }
+    let listed = git(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", path])?;
+    if listed.stdout.is_empty() {
+        bail!("no changes in {path}");
+    }
     let tracked = git(&root, &["ls-files", "--error-unmatch", "--", path])?.status.success();
+    // No external diff programs or text converters a repo's config may name.
     let out = if tracked {
-        git(&root, &["diff", "HEAD", "--no-color", "--", path])?
+        git(&root, &["diff", "HEAD", "--no-color", "--no-ext-diff", "--no-textconv", "--", path])?
     } else {
-        git(&root, &["diff", "--no-color", "--no-index", "--", "/dev/null", path])?
+        git(&root, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-index", "--", "/dev/null", path])?
     };
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     let truncated = text.len() > 400_000;
@@ -1145,6 +1255,9 @@ fn create_worktree(project: &str, branch: &str) -> Result<String> {
         bail!("bad branch name");
     }
     let slug: String = branch.replace('/', "-").chars().filter(|c| c.is_alphanumeric() || "-_.".contains(*c)).collect();
+    if slug.trim_matches('.').is_empty() {
+        bail!("bad branch name");
+    }
     let p = Path::new(project);
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let path = p.parent().unwrap_or(p).join(format!("{name}.worktrees")).join(slug);
@@ -1181,6 +1294,20 @@ mod tests {
     fn diff_paths_stay_inside() {
         assert!(git_diff("/tmp", "../etc/passwd").is_err());
         assert!(git_diff("/tmp", "/etc/passwd").is_err());
+        // A symlink in the repo that points outside it, and an ignored file: neither is shown.
+        let dir = std::env::temp_dir().join(format!("octomux-mobile-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        git(&d, &["init", "-q"]).unwrap();
+        std::fs::write(dir.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        std::os::unix::fs::symlink("/etc", dir.join("link")).unwrap();
+        assert!(git_diff(&d, "link/hosts").is_err(), "through a symlink");
+        assert!(git_diff(&d, ".env").is_err(), "ignored file");
+        assert!(git_diff(&d, "a.txt").unwrap()["diff"].as_str().unwrap().contains("+hello"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
