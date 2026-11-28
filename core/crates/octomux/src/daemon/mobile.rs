@@ -97,6 +97,12 @@ struct Device {
     paired_at: u64,
     #[serde(default)]
     last_seen: u64,
+    /// The phone's Live Activity (agents on its Lock Screen) push token, while one runs.
+    #[serde(default)]
+    la_token: Option<String>,
+    /// Session titles on it (they travel unsealed: Apple shows a Live Activity's content as sent); else counts only.
+    #[serde(default)]
+    la_titles: bool,
 }
 
 struct Pairing {
@@ -158,6 +164,8 @@ pub struct Mobile {
     stale_tokens: Arc<Mutex<Vec<String>>>,
     /// Sessions phones were told need input: when that ends, their notification is taken back.
     pushed_waiting: Mutex<std::collections::HashSet<String>>,
+    /// The Live Activity feed runs (once per daemon).
+    la_started: AtomicBool,
 }
 
 fn random_bytes(n: usize) -> Vec<u8> {
@@ -333,6 +341,7 @@ impl Daemon {
 
     /// At start: listen when phones are turned on.
     pub(super) fn mobile_start(self: &Arc<Self>) {
+        self.start_live_activity_feed();
         if self.mobile_cfg().enabled {
             if let Err(e) = self.mobile_listen() {
                 eprintln!("[mobile] not listening: {e:#}");
@@ -576,6 +585,99 @@ impl Daemon {
                 }
             }
             send_pushes(&url, &targets, &body, &n.session_id, false, &stale);
+        });
+    }
+
+    /// What a phone's Live Activity shows: how many agents wait, work, are done; with `titles`, up to three of them
+    /// (the waiting ones first, oldest first). Field names are the phone's `AgentsAttributes.ContentState`.
+    fn live_activity_state(&self, titles: bool) -> Value {
+        let st = self.state.lock().unwrap();
+        let shown: Vec<&Session> = st.sessions.iter()
+            .filter(|s| s.placement != octomux_proto::control::Placement::Dock
+                && !matches!(s.state, octomux_proto::control::SessionState::Stopped | octomux_proto::control::SessionState::Exited))
+            .collect();
+        let count = |a: Activity| shown.iter().filter(|s| s.activity == a).count();
+        let mut rows: Vec<Value> = Vec::new();
+        if titles {
+            let mut list: Vec<&&Session> = shown.iter().filter(|s| matches!(s.activity, Activity::NeedsInput | Activity::Working)).collect();
+            list.sort_by_key(|s| (s.activity != Activity::NeedsInput, if s.activity == Activity::NeedsInput { s.last_activity_at as i64 } else { -(s.last_activity_at as i64) }));
+            for s in list.into_iter().take(3) {
+                let title = if !s.custom_title.is_empty() { s.custom_title.clone() } else if !s.agent_title.is_empty() { s.agent_title.clone() } else { s.title.clone() };
+                let kind = s.profile_id.as_ref().and_then(|id| st.profiles.iter().find(|p| &p.id == id))
+                    .and_then(|p| serde_json::to_value(p.kind).ok()).and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_else(|| if s.agent_app.is_some() { "generic".into() } else { "terminal".into() });
+                let status = if s.activity == Activity::NeedsInput { "waiting" } else { "working" };
+                rows.push(json!({ "title": title.chars().take(60).collect::<String>(), "kind": kind, "status": status, "since": s.last_activity_at }));
+            }
+        }
+        json!({ "waiting": count(Activity::NeedsInput), "working": count(Activity::Working), "done": count(Activity::Done), "rows": rows })
+    }
+
+    /// Keeps phones' Live Activities current: on each state change (at most every 5 s per phone, at once when one
+    /// more agent waits) a push to the phones not connected (an open app updates its own); once nothing waits or
+    /// works for 10 minutes, the Live Activity ends.
+    fn start_live_activity_feed(self: &Arc<Self>) {
+        if self.mobile.la_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let d = self.clone();
+        let (tx, rx): (Sender<String>, Receiver<String>) = channel();
+        d.subs.lock().unwrap().push(tx);
+        std::thread::spawn(move || {
+            let mut sent: HashMap<String, (Value, Instant)> = HashMap::new();
+            let mut quiet_since: Option<Instant> = None;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    _ => while rx.try_recv().is_ok() {},
+                }
+                let cfg = d.mobile_cfg();
+                let devices: Vec<Device> = d.with_devices(|l| l.iter().filter(|x| x.la_token.is_some()).cloned().collect(), false);
+                if cfg.push_url.is_empty() || devices.is_empty() {
+                    sent.clear();
+                    quiet_since = None;
+                    continue;
+                }
+                let counts = d.live_activity_state(false);
+                let busy = counts["waiting"].as_u64().unwrap_or(0) + counts["working"].as_u64().unwrap_or(0) > 0;
+                if busy {
+                    quiet_since = None;
+                } else if quiet_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(600) {
+                    // Quiet for a while: end them, and forget the tokens (an ended activity takes no more pushes).
+                    for dev in &devices {
+                        let token = dev.la_token.clone().unwrap_or_default();
+                        let end = json!({ "event": "end", "content-state": counts, "timestamp": util::now_secs(), "dismissal-date": util::now_secs() });
+                        send_live_activity(&cfg.push_url, &token, dev.apns_env.as_deref(), &end, false);
+                        sent.remove(&token);
+                    }
+                    let ids: Vec<String> = devices.iter().map(|x| x.id.clone()).collect();
+                    d.with_devices(|l| for x in l.iter_mut() { if ids.contains(&x.id) { x.la_token = None } }, true);
+                    quiet_since = None;
+                    continue;
+                }
+                let connected: Vec<String> = d.mobile.conns.lock().unwrap().values().map(|c| c.device_id.clone()).collect();
+                let full = d.live_activity_state(true);
+                for dev in devices.iter().filter(|x| !connected.contains(&x.id)) {
+                    let token = dev.la_token.clone().unwrap_or_default();
+                    let content = if dev.la_titles { &full } else { &counts };
+                    let (urgent, due) = match sent.get(&token) {
+                        Some((last, _)) if last == content => continue,
+                        Some((last, at)) => (content["waiting"].as_u64() > last["waiting"].as_u64(), at.elapsed() >= Duration::from_secs(5)),
+                        None => (content["waiting"].as_u64().unwrap_or(0) > 0, true),
+                    };
+                    if !urgent && !due {
+                        continue;
+                    }
+                    let update = json!({ "event": "update", "content-state": content, "timestamp": util::now_secs() });
+                    match send_live_activity(&cfg.push_url, &token, dev.apns_env.as_deref(), &update, urgent) {
+                        Some(410) => {
+                            let id = dev.id.clone();
+                            d.with_devices(|l| if let Some(x) = l.iter_mut().find(|x| x.id == id) { x.la_token = None }, true);
+                        }
+                        _ => { sent.insert(token, (content.clone(), Instant::now())); }
+                    }
+                }
+            }
         });
     }
 
@@ -839,6 +941,22 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Sends one sealed payload to each device through the push service. `background`: a silent push for the app
 /// (taking a notification back), not an alert.
+/// One Live Activity push (its content is not sealed: Apple shows it as sent). Returns the push service's status
+/// when it refused (410: the activity is gone).
+fn send_live_activity(url: &str, token: &str, env: Option<&str>, activity: &Value, urgent: bool) -> Option<u16> {
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build();
+    let req = json!({ "token": token, "env": env.unwrap_or("production"), "type": "liveactivity", "payload": "",
+        "activity": activity, "priority": if urgent { 10 } else { 5 } });
+    match agent.post(url).send_json(req) {
+        Ok(_) => None,
+        Err(ureq::Error::Status(code, _)) => Some(code),
+        Err(e) => {
+            eprintln!("[mobile] live activity push failed: {e}");
+            None
+        }
+    }
+}
+
 fn send_pushes(url: &str, targets: &[Device], body: &Value, collapse: &str, background: bool, stale: &Mutex<Vec<String>>) {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(10)).build();
     for dev in targets {
@@ -1142,7 +1260,7 @@ impl PhoneConn {
         let secret = b64url(&random_bytes(32));
         let push_key = b64(&random_bytes(32));
         let dev = Device { id: util::short_id(), name: name.to_string(), secret_hash: sha256_hex(secret.as_bytes()), push_key: push_key.clone(),
-            apns_token: None, apns_env: None, paired_at: util::now_secs(), last_seen: util::now_secs() };
+            apns_token: None, apns_env: None, paired_at: util::now_secs(), last_seen: util::now_secs(), la_token: None, la_titles: false };
         let id = dev.id.clone();
         self.d.with_devices(|l| l.push(dev), true);
         self.d.audit(&format!("paired {id} ({name}) from {}", self.peer));
@@ -1176,6 +1294,22 @@ impl PhoneConn {
                 if let Some(c) = d.mobile.conns.lock().unwrap().get_mut(&self.conn_id) {
                     c.viewing = v;
                 }
+                Ok(json!({ "ok": true }))
+            }
+            // The phone started a Live Activity: pushes keep it current while the app isn't open.
+            "liveactivity.register" => {
+                let token = req("token")?;
+                if token.len() > 400 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+                    bail!("bad token");
+                }
+                let titles = p.get("titles").and_then(|v| v.as_bool()).unwrap_or(false);
+                let me = self.device.clone().unwrap();
+                d.with_devices(|l| if let Some(dev) = l.iter_mut().find(|x| x.id == me) { dev.la_token = Some(token); dev.la_titles = titles }, true);
+                Ok(json!({ "ok": true }))
+            }
+            "liveactivity.end" => {
+                let me = self.device.clone().unwrap();
+                d.with_devices(|l| if let Some(dev) = l.iter_mut().find(|x| x.id == me) { dev.la_token = None }, true);
                 Ok(json!({ "ok": true }))
             }
             "push.register" => {
