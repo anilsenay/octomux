@@ -101,6 +101,9 @@ struct MobileSettings: View {
                 SettingRow("Needs input") { SettingSwitch(isOn: flag("notify_needs_input")) }
                 SettingRow("Finished") { SettingSwitch(isOn: flag("notify_done")) }
                 SettingRow("Stopped on an error") { SettingSwitch(isOn: flag("notify_error")) }
+                SettingRow("Not while I'm at this Mac", desc: "While you use this Mac (input in the last two minutes, screen unlocked) it tells you itself: an agent waiting is pushed only once you leave it, if it still waits.") {
+                    SettingSwitch(isOn: flag("quiet_at_mac"))
+                }
                 SettingRow("Push service", desc: "Delivers to Apple's push service. It only sees your phone's token and sealed content. Empty turns push off.") {
                     TextField("https://…", text: $pushURL)
                         .textFieldStyle(.roundedBorder).frame(width: 260).font(T.mono(11))

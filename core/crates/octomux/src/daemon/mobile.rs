@@ -61,6 +61,10 @@ struct Config {
     notify_done: bool,
     #[serde(default = "yes")]
     notify_error: bool,
+    /// Not while you're at this Mac (input in the last two minutes, screen unlocked): a waiting agent's push waits
+    /// until you leave it; finished turns and errors aren't pushed.
+    #[serde(default = "yes")]
+    quiet_at_mac: bool,
 }
 
 fn default_port() -> u16 {
@@ -77,7 +81,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: false, port: default_port(), push_url: default_push_url(), notify_needs_input: true, notify_done: true, notify_error: true }
+        Config { enabled: false, port: default_port(), push_url: default_push_url(), notify_needs_input: true, notify_done: true, notify_error: true, quiet_at_mac: true }
     }
 }
 
@@ -164,6 +168,8 @@ pub struct Mobile {
     stale_tokens: Arc<Mutex<Vec<String>>>,
     /// Sessions phones were told need input: when that ends, their notification is taken back.
     pushed_waiting: Mutex<std::collections::HashSet<String>>,
+    /// Sessions waiting now whose push waits for you to leave the Mac: answered meanwhile, it's never sent.
+    held_waiting: Arc<Mutex<std::collections::HashSet<String>>>,
     /// The Live Activity feed runs (once per daemon).
     la_started: AtomicBool,
 }
@@ -428,7 +434,7 @@ impl Daemon {
                 if let Some(u) = p.get("push_url").and_then(|v| v.as_str()) {
                     cfg.push_url = u.trim().to_string();
                 }
-                for (k, f) in [("notify_needs_input", &mut cfg.notify_needs_input), ("notify_done", &mut cfg.notify_done), ("notify_error", &mut cfg.notify_error)] {
+                for (k, f) in [("notify_needs_input", &mut cfg.notify_needs_input), ("notify_done", &mut cfg.notify_done), ("notify_error", &mut cfg.notify_error), ("quiet_at_mac", &mut cfg.quiet_at_mac)] {
                     if let Some(b) = p.get(k).and_then(|v| v.as_bool()) {
                         *f = b;
                     }
@@ -531,7 +537,7 @@ impl Daemon {
             "request": request,
             "enabled": cfg.enabled, "listening": running.is_some(), "port": running.unwrap_or(cfg.port), "fingerprint": fp,
             "name": name, "addresses": addrs, "devices": devices, "pairing": pairing, "push_url": cfg.push_url,
-            "notify_needs_input": cfg.notify_needs_input, "notify_done": cfg.notify_done, "notify_error": cfg.notify_error,
+            "notify_needs_input": cfg.notify_needs_input, "notify_done": cfg.notify_done, "notify_error": cfg.notify_error, "quiet_at_mac": cfg.quiet_at_mac, "at_mac": presence::at_mac(),
         })
     }
 
@@ -563,11 +569,33 @@ impl Daemon {
         if targets.is_empty() {
             return;
         }
+        // At the Mac: it notifies you there. A finished turn or an error isn't pushed; a waiting agent's push waits
+        // until you leave (no input for two minutes, or the screen locked), unless it's answered first.
+        let hold = cfg.quiet_at_mac && presence::at_mac();
+        if hold && n.kind != "needs_input" {
+            return;
+        }
         if n.kind == "needs_input" {
             self.mobile.pushed_waiting.lock().unwrap().insert(n.session_id.clone());
+            if hold {
+                self.mobile.held_waiting.lock().unwrap().insert(n.session_id.clone());
+            }
         }
-        let (n, url, stale) = (n.clone(), cfg.push_url.clone(), self.mobile.stale_tokens.clone());
+        let (n, url, stale, held) = (n.clone(), cfg.push_url.clone(), self.mobile.stale_tokens.clone(), self.mobile.held_waiting.clone());
         std::thread::spawn(move || {
+            if hold {
+                let start = Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_secs(10));
+                    if !held.lock().unwrap().contains(&n.session_id) || start.elapsed() > Duration::from_secs(4 * 3600) {
+                        return;
+                    }
+                    if !presence::at_mac() {
+                        held.lock().unwrap().remove(&n.session_id);
+                        break;
+                    }
+                }
+            }
             let mut body = phone_notification(&n, None);
             if let Some(p) = transcript {
                 if n.kind == "needs_input" {
@@ -697,7 +725,9 @@ impl Daemon {
     /// The agent stopped waiting (answered anywhere): phones that were told take their notification back (a
     /// silent push the app handles; nothing shows).
     pub(super) fn mobile_waiting_ended(&self, session_id: &str) {
-        if !self.mobile.pushed_waiting.lock().unwrap().remove(session_id) {
+        // A push still held for your leaving the Mac is dropped: it was answered.
+        let was_held = self.mobile.held_waiting.lock().unwrap().remove(session_id);
+        if !self.mobile.pushed_waiting.lock().unwrap().remove(session_id) || was_held {
             return;
         }
         let cfg = self.mobile_cfg();
@@ -1831,5 +1861,53 @@ mod bonjour {
             #[cfg(target_os = "macos")]
             unsafe { DNSServiceRefDeallocate(self.0) }
         }
+    }
+}
+
+/// Whether you're at this Mac: its screen unlocked, this user on its console, and input in the last two minutes.
+/// (A Mac without a login session, or asleep, counts as away.)
+mod presence {
+    #[cfg(target_os = "macos")]
+    pub fn at_mac() -> bool {
+        use std::ffi::{c_char, c_void};
+        type CfRef = *const c_void;
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFDictionaryGetValue(d: CfRef, key: CfRef) -> CfRef;
+            fn CFStringCreateWithCString(alloc: CfRef, s: *const c_char, encoding: u32) -> CfRef;
+            fn CFBooleanGetValue(b: CfRef) -> bool;
+            fn CFGetTypeID(x: CfRef) -> usize;
+            fn CFBooleanGetTypeID() -> usize;
+            fn CFRelease(x: CfRef);
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGSessionCopyCurrentDictionary() -> CfRef;
+            fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+        }
+        const UTF8: u32 = 0x0800_0100;
+        unsafe {
+            let d = CGSessionCopyCurrentDictionary();
+            if d.is_null() {
+                return false;
+            }
+            let flag = |name: &[u8]| -> Option<bool> {
+                let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr() as *const c_char, UTF8);
+                let v = CFDictionaryGetValue(d, key);
+                CFRelease(key);
+                (!v.is_null() && CFGetTypeID(v) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(v))
+            };
+            let locked = flag(b"CGSSessionScreenIsLocked\0").unwrap_or(false);
+            let on_console = flag(b"kCGSSessionOnConsoleKey\0").unwrap_or(true);
+            CFRelease(d);
+            // HID system state, any input event.
+            let idle = CGEventSourceSecondsSinceLastEventType(1, u32::MAX);
+            !locked && on_console && idle < 120.0
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn at_mac() -> bool {
+        false
     }
 }
