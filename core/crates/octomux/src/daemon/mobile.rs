@@ -597,20 +597,33 @@ impl Daemon {
                 && !matches!(s.state, octomux_proto::control::SessionState::Stopped | octomux_proto::control::SessionState::Exited))
             .collect();
         let count = |a: Activity| shown.iter().filter(|s| s.activity == a).count();
+        let kind_of = |s: &Session| -> String {
+            s.profile_id.as_ref().and_then(|id| st.profiles.iter().find(|p| &p.id == id))
+                .and_then(|p| serde_json::to_value(p.kind).ok()).and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_else(|| if s.agent_app.is_some() { "generic".into() } else { "terminal".into() })
+        };
+        // Every agent as its kind and status (no titles): the Lock Screen draws each one's tile. Waiting first
+        // (oldest first), then working, then done; at most eight.
+        let mut agents: Vec<&&Session> = shown.iter().filter(|s| matches!(s.activity, Activity::NeedsInput | Activity::Working | Activity::Done)).collect();
+        let rank = |a: Activity| match a { Activity::NeedsInput => 0, Activity::Working => 1, _ => 2 };
+        agents.sort_by_key(|s| (rank(s.activity), if s.activity == Activity::NeedsInput { s.last_activity_at as i64 } else { -(s.last_activity_at as i64) }));
+        let agents: Vec<Value> = agents.iter().take(8).map(|s| json!({ "kind": kind_of(s),
+            "status": match s.activity { Activity::NeedsInput => "waiting", Activity::Working => "working", _ => "done" } })).collect();
+        // Since when the longest-waiting agent waits: the Lock Screen counts up from it without pushes.
+        let oldest = shown.iter().filter(|s| s.activity == Activity::NeedsInput).map(|s| s.last_activity_at).min();
         let mut rows: Vec<Value> = Vec::new();
         if titles {
             let mut list: Vec<&&Session> = shown.iter().filter(|s| matches!(s.activity, Activity::NeedsInput | Activity::Working)).collect();
             list.sort_by_key(|s| (s.activity != Activity::NeedsInput, if s.activity == Activity::NeedsInput { s.last_activity_at as i64 } else { -(s.last_activity_at as i64) }));
             for s in list.into_iter().take(3) {
                 let title = if !s.custom_title.is_empty() { s.custom_title.clone() } else if !s.agent_title.is_empty() { s.agent_title.clone() } else { s.title.clone() };
-                let kind = s.profile_id.as_ref().and_then(|id| st.profiles.iter().find(|p| &p.id == id))
-                    .and_then(|p| serde_json::to_value(p.kind).ok()).and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_else(|| if s.agent_app.is_some() { "generic".into() } else { "terminal".into() });
+                let kind = kind_of(s);
                 let status = if s.activity == Activity::NeedsInput { "waiting" } else { "working" };
                 rows.push(json!({ "title": title.chars().take(60).collect::<String>(), "kind": kind, "status": status, "since": s.last_activity_at }));
             }
         }
-        json!({ "waiting": count(Activity::NeedsInput), "working": count(Activity::Working), "done": count(Activity::Done), "rows": rows })
+        json!({ "waiting": count(Activity::NeedsInput), "working": count(Activity::Working), "done": count(Activity::Done), "rows": rows,
+            "agents": agents, "oldest": oldest })
     }
 
     /// Keeps phones' Live Activities current: on each state change (at most every 5 s per phone, at once when one
