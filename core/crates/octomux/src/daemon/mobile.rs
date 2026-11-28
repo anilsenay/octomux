@@ -1034,8 +1034,9 @@ impl PhoneConn {
     }
 
     fn welcome(&self, device_id: &str) -> Value {
+        // The addresses now, so a phone learns of a VPN set up after it paired (it tries them all at once).
         json!({ "version": PROTOCOL, "capabilities": CAPABILITIES, "device_id": device_id,
-            "host": { "name": host_name(), "home": util::home_dir() } })
+            "host": { "name": host_name(), "home": util::home_dir() }, "addrs": addresses() })
     }
 
     fn register(&mut self, device_id: &str) {

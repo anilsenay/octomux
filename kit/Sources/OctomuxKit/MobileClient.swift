@@ -34,6 +34,8 @@ public struct Welcome: Sendable {
     public var host: MHost
     public var secret: String?
     public var pushKey: String?
+    /// The Mac's addresses now (a VPN set up after pairing shows up here); empty from an older Mac.
+    public var addresses: [String] = []
 }
 
 /// One WebSocket connection to Octomux on a Mac: TLS pinned to the certificate from the pairing code, JSON
@@ -55,6 +57,9 @@ public final class MobileConnection: NSObject, URLSessionWebSocketDelegate, @unc
     /// Set when the connection can never work (the certificate isn't the paired one): requests fail with it.
     private var fatal: MobileError?
     private var pingTimer: DispatchSourceTimer?
+    /// Set once the TLS handshake (pinned) and the WebSocket upgrade went through.
+    private var opened = false
+    private var openWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private let queue = DispatchQueue(label: "octomux.mobile.connection")
 
     public init(fingerprint: String) {
@@ -149,8 +154,30 @@ public final class MobileConnection: NSObject, URLSessionWebSocketDelegate, @unc
         lock.lock()
         let all = pending
         pending = [:]
+        let waiters = openWaiters
+        openWaiters = [:]
         lock.unlock()
         all.values.forEach { $0.resume(throwing: e) }
+        waiters.values.forEach { $0.resume(throwing: e) }
+    }
+
+    /// Waits until the socket is open (the Mac answered at this address with the paired certificate), at most
+    /// `timeout` seconds. Nothing is sent: the Mac lets an unsigned-in socket make one request only.
+    func waitOpen(timeout: TimeInterval) async throws {
+        let id = UUID()
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if opened { lock.unlock(); c.resume(); return }
+            if let f = fatal { lock.unlock(); c.resume(throwing: f); return }
+            if closed || task == nil { lock.unlock(); c.resume(throwing: MobileError("closed")); return }
+            openWaiters[id] = c
+            lock.unlock()
+            // Resumed exactly once: by the open, a failure, or this timeout (whichever takes it out first).
+            queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard let self, let w = self.lock.withLock({ self.openWaiters.removeValue(forKey: id) }) else { return }
+                w.resume(throwing: MobileError("no answer"))
+            }
+        }
     }
 
     private func receive(_ t: URLSessionWebSocketTask) {
@@ -242,6 +269,16 @@ public final class MobileConnection: NSObject, URLSessionWebSocketDelegate, @unc
         }
     }
 
+    public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        lock.lock()
+        guard task === webSocketTask else { lock.unlock(); return }
+        opened = true
+        let waiters = openWaiters
+        openWaiters = [:]
+        lock.unlock()
+        waiters.values.forEach { $0.resume() }
+    }
+
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         ended(webSocketTask, reason: "closed by the Mac")
     }
@@ -257,19 +294,46 @@ extension MobileConnection {
         let h = o["host"] as? [String: Any] ?? [:]
         return Welcome(version: (o["version"] as? NSNumber)?.intValue ?? 0, capabilities: o["capabilities"] as? [String] ?? [], deviceId: dev,
                        host: MHost(name: h["name"] as? String ?? "Mac", home: h["home"] as? String ?? ""),
-                       secret: o["secret"] as? String, pushKey: o["push_key"] as? String)
+                       secret: o["secret"] as? String, pushKey: o["push_key"] as? String, addresses: o["addrs"] as? [String] ?? [])
     }
 
-    /// Tries each address in turn (local network first, then VPN) until one answers `first`.
+    /// Opens a socket to every address at once and talks (`first`) on the one that opens first; the others close.
+    /// Unreachable addresses (another network's, a VPN that isn't on) then cost nothing, instead of each waiting for
+    /// its timeout in turn. If talking there fails, the remaining addresses are tried one by one.
     public static func connect(fingerprint: String, addresses: [String], port: Int,
-                               first: (MobileConnection) async throws -> Welcome) async throws -> (MobileConnection, Welcome) {
-        var lastError: Error = MobileError("no address to try")
-        for a in addresses {
-            let c = MobileConnection(fingerprint: fingerprint)
-            c.open(address: a, port: port)
+                               first: @escaping @Sendable (MobileConnection) async throws -> Welcome) async throws -> (MobileConnection, Welcome) {
+        guard !addresses.isEmpty else { throw MobileError("no address to try") }
+        let conns = addresses.map { _ in MobileConnection(fingerprint: fingerprint) }
+        for (c, a) in zip(conns, addresses) { c.open(address: a, port: port) }
+        // The first to open (local addresses are listed first and usually answer first anyway).
+        let winner: Int? = await withTaskGroup(of: Int?.self) { g in
+            for (i, c) in conns.enumerated() {
+                g.addTask { (try? await c.waitOpen(timeout: 6)) != nil ? i : nil }
+            }
+            for await i in g {
+                if let i {
+                    // The others' waits end when they close (a task group waits for every child before it returns).
+                    for (j, c) in conns.enumerated() where j != i { c.close() }
+                    return i
+                }
+            }
+            return nil
+        }
+        guard let w = winner else {
+            // None opened: a certificate that isn't the paired one says so; else the Mac isn't reachable from here.
+            let f = conns.lazy.compactMap({ c in c.lock.withLock { c.fatal } }).first
+            conns.forEach { $0.close() }
+            throw f ?? MobileError("no answer from the Mac")
+        }
+        var order = Array(addresses.indices)
+        order.removeAll { $0 == w }
+        order.insert(w, at: 0)
+        var lastError: Error = MobileError("Couldn't reach your Mac at \(addresses.joined(separator: ", ")).")
+        for (n, i) in order.enumerated() {
+            let c = n == 0 ? conns[i] : MobileConnection(fingerprint: fingerprint)
+            if n > 0 { c.open(address: addresses[i], port: port) }
             do {
-                let w = try await first(c)
-                return (c, w)
+                return (c, try await first(c))
             } catch {
                 c.close()
                 lastError = error
