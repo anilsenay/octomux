@@ -128,6 +128,16 @@ def handle(text):
     if "edit" in text.lower():
         ask_permission(os.path.join(os.getcwd(), "src/pair.rs"))
         return
+    m = re.search(r"run (\d+) steps", text.lower())
+    if m:
+        # Commands one after another, a second apart (the chat's last row grows while you type).
+        for i in range(int(m.group(1))):
+            tid = "step-" + uuid.uuid4().hex[:8]
+            w({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": f"echo step {i + 1}"}}]}})
+            time.sleep(0.5)
+            w({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": f"step {i + 1}"}]}})
+            print(f"{G}⏺{N} Bash(echo step {i + 1})")
+            time.sleep(0.5)
     reply = f"Echo from the fake agent: **{text}**"
     w({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})
     print(f"{G}⏺{N} {reply}")
