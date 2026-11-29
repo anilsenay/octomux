@@ -393,7 +393,14 @@ struct Inner {
     exited: Option<ExitInfo>,
     cols: u16,
     rows: u16,
-    last_activity_event: Instant,
+    /// Output came since the screen was last compared (see `watch_activity`).
+    dirty: bool,
+    last_output: Instant,
+    last_check: Instant,
+    /// The visible screen (text and colors) as last compared.
+    screen_hash: u64,
+    /// Until then a changed screen is the program redrawing for a resize, not activity.
+    rebase_until: Instant,
     /// Main screen as it was when the alternate screen was entered.
     main_snapshot: Option<Vec<u8>>,
     /// Set when a resize cut or re-wrapped lines on our screen (see `resize_keeps_screen`): our
@@ -401,6 +408,36 @@ struct Inner {
     /// later resizes too (vt100 also drops wrap flags on resize). Cleared once everything above the
     /// prompt is blank again (`clear`, a fresh shell).
     tainted: bool,
+}
+
+fn screen_hash<C: vt100::Callbacks>(p: &vt100::Parser<C>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // The rows only: not where the cursor is or whether it shows.
+    let sc = p.screen();
+    for row in sc.rows_formatted(0, sc.size().1) {
+        row.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Whether the output since the last look changed the screen (see `Shared::watch_activity`).
+fn activity_due(inner: &mut Inner, now: Instant) -> bool {
+    if !inner.dirty {
+        return false;
+    }
+    let settled = now.duration_since(inner.last_output) >= Duration::from_millis(200);
+    if !settled && now.duration_since(inner.last_check) < Duration::from_secs(1) {
+        return false;
+    }
+    inner.dirty = false;
+    inner.last_check = now;
+    let h = screen_hash(&inner.parser);
+    if h == inner.screen_hash {
+        return false;
+    }
+    inner.screen_hash = h;
+    now >= inner.rebase_until
 }
 
 const ALT_ENTER: &[&[u8]] = &[b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
@@ -490,10 +527,8 @@ impl Shared {
         for ev in events {
             Self::broadcast_locked(&mut inner, |r| r == Role::Monitor, &Frame::json(Kind::Event, &ev));
         }
-        if inner.last_activity_event.elapsed() > Duration::from_millis(1000) {
-            inner.last_activity_event = Instant::now();
-            Self::broadcast_locked(&mut inner, |r| r == Role::Monitor, &Frame::json(Kind::Event, &HolderEvent::Activity));
-        }
+        inner.dirty = true;
+        inner.last_output = Instant::now();
         drop(inner);
         if !replies.is_empty() {
             let mut w = self.pty_writer.lock().unwrap();
@@ -502,6 +537,25 @@ impl Shared {
             }
             let _ = w.flush();
         }
+    }
+
+    /// Activity is the visible screen changing, not output as such: programs repaint an unchanged screen
+    /// (Claude Code does every half hour, idle or not), and that kept long-quiet sessions "active just now".
+    /// Compared once output settles (or every second while it streams); after a resize the redraw only
+    /// takes the new picture as the one to compare with.
+    fn watch_activity(self: &Arc<Self>) {
+        let shared = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let mut inner = shared.inner.lock().unwrap();
+            if inner.exited.is_some() {
+                return;
+            }
+            if !activity_due(&mut inner, Instant::now()) {
+                continue;
+            }
+            Self::broadcast_locked(&mut inner, |r| r == Role::Monitor, &Frame::json(Kind::Event, &HolderEvent::Activity));
+        });
     }
 
     /// Returns whether the size changed.
@@ -519,6 +573,7 @@ impl Shared {
             inner.tainted = true;
         }
         inner.parser.screen_mut().set_size(rows, cols);
+        inner.rebase_until = Instant::now() + Duration::from_millis(1500);
         Self::broadcast_locked(&mut inner, |r| r == Role::View, &Frame::json(Kind::Event, &HolderEvent::Resized { cols, rows }));
         drop(inner);
         let _ = self.master.lock().unwrap().resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
@@ -694,7 +749,11 @@ pub fn run(paths: Paths, args: HolderArgs) -> Result<()> {
             exited: None,
             cols,
             rows,
-            last_activity_event: Instant::now() - Duration::from_secs(10),
+            dirty: false,
+            last_output: Instant::now(),
+            last_check: Instant::now(),
+            screen_hash: screen_hash(&vt100::Parser::new(rows, cols, 0)),
+            rebase_until: Instant::now(),
             main_snapshot: None,
             tainted: false,
         }),
@@ -710,6 +769,7 @@ pub fn run(paths: Paths, args: HolderArgs) -> Result<()> {
     let listener = UnixListener::bind(&sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
     util::set_mode_0600(&sock_path);
     shared.write_info();
+    shared.watch_activity();
 
     // PTY reader.
     {
@@ -922,6 +982,76 @@ mod tests {
     fn p(s: &str) -> Option<HolderEvent> {
         let parts: Vec<&[u8]> = s.split(';').map(|x| x.as_bytes()).collect();
         parse_osc(&parts)
+    }
+
+    fn inner(rows: u16, cols: u16) -> Inner {
+        let parser = vt100::Parser::new_with_callbacks(rows, cols, 0, Callbacks::default());
+        let t = Instant::now();
+        Inner {
+            screen_hash: screen_hash(&parser),
+            parser,
+            clients: Vec::new(),
+            next_client: 1,
+            exited: None,
+            cols,
+            rows,
+            dirty: false,
+            last_output: t,
+            last_check: t,
+            rebase_until: t,
+            main_snapshot: None,
+            tainted: false,
+        }
+    }
+
+    /// Output at `at`, then whether activity is reported once it settled.
+    fn feed_at(i: &mut Inner, at: Instant, data: &[u8]) -> bool {
+        i.process(data);
+        i.dirty = true;
+        i.last_output = at;
+        activity_due(i, at + Duration::from_millis(300))
+    }
+
+    #[test]
+    fn activity_is_the_screen_changing() {
+        let mut i = inner(5, 40);
+        let t = Instant::now();
+        let screen = b"\x1b[H\x1b[2J\x1b[1m> \x1b[0mfix the tests\r\n\x1b[2m? for shortcuts\x1b[0m";
+        assert!(feed_at(&mut i, t, screen), "a first picture");
+        // Claude Code's half-hourly repaint: cleared and drawn again the same.
+        assert!(!feed_at(&mut i, t + Duration::from_secs(1800), screen), "a repaint of the same screen");
+        assert!(!feed_at(&mut i, t + Duration::from_secs(1801), b"\x1b[?25l\x1b[3;1H\x1b[?25h\x1b]0;title\x07"), "cursor and title only");
+        assert!(feed_at(&mut i, t + Duration::from_secs(1802), b"\x1b[3;1Hdone"), "new text");
+        assert!(feed_at(&mut i, t + Duration::from_secs(1803), b"\x1b[3;1H\x1b[31mdone"), "the same text in another color");
+        assert!(!activity_due(&mut i, t + Duration::from_secs(1900)), "nothing came since");
+    }
+
+    #[test]
+    fn activity_while_output_streams() {
+        let mut i = inner(5, 40);
+        let t = Instant::now();
+        i.process(b"working");
+        i.dirty = true;
+        i.last_output = t + Duration::from_millis(1100);
+        i.last_check = t;
+        assert!(activity_due(&mut i, t + Duration::from_millis(1150)), "a second into a stream, before it settles");
+        i.process(b".");
+        i.dirty = true;
+        i.last_output = t + Duration::from_millis(1300);
+        assert!(!activity_due(&mut i, t + Duration::from_millis(1350)), "not again within the second");
+        assert!(activity_due(&mut i, t + Duration::from_millis(1600)), "once it settled");
+    }
+
+    #[test]
+    fn a_resize_redraw_is_not_activity() {
+        let mut i = inner(5, 40);
+        let t = Instant::now();
+        assert!(feed_at(&mut i, t, b"\x1b[H\x1b[2Jhello"));
+        i.parser.screen_mut().set_size(5, 30);
+        i.rebase_until = t + Duration::from_secs(2);
+        assert!(!feed_at(&mut i, t + Duration::from_millis(500), b"\x1b[H\x1b[2Jhello at 30"), "the program's redraw for the new size");
+        assert!(!feed_at(&mut i, t + Duration::from_secs(3), b"\x1b[H\x1b[2Jhello at 30"), "the redrawn picture is the one compared with");
+        assert!(feed_at(&mut i, t + Duration::from_secs(4), b"\x1b[2;1Hmore"), "later output");
     }
 
     #[test]
