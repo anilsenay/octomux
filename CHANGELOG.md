@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2
+
+- **Messages from the phone** reach a session started from a Claude profile as you wrote them too (0.7.1 missed
+  those when Claude hadn't reported itself): a long message no longer arrives as pasted text.
+
 ## 0.7.1
 
 - **"Last active" means the screen changed.** Sessions you hadn't touched in a while showed as active "now" (in
