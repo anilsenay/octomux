@@ -573,6 +573,9 @@ impl Shared {
             inner.tainted = true;
         }
         inner.parser.screen_mut().set_size(rows, cols);
+        // The reflowed picture is the one to compare with, and the program's redraw for the size soon after is
+        // no activity either.
+        inner.screen_hash = screen_hash(&inner.parser);
         inner.rebase_until = Instant::now() + Duration::from_millis(1500);
         Self::broadcast_locked(&mut inner, |r| r == Role::View, &Frame::json(Kind::Event, &HolderEvent::Resized { cols, rows }));
         drop(inner);

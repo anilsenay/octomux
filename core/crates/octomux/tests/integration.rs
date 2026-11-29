@@ -38,7 +38,7 @@ impl Env {
     }
 
     fn start_daemon(&mut self) {
-        let child = Command::new(BIN)
+        let child = bin()
             .arg("daemon")
             .env("OCTOMUX_HOME", &self.home)
             .env("CLAUDE_CODE_CHILD_SESSION", "1")
@@ -220,6 +220,20 @@ fn sweep_abandoned_homes() {
         }
         let _ = std::fs::remove_dir_all(&home);
     }
+}
+
+/// The binary, without what the developer's own session put in the environment: run inside an Octomux session,
+/// `OCTOMUX_SESSION_ID` and `OCTOMUX_HOME` win over a test's `ADE_*` and reach the real daemon (a hook there
+/// told it that session's conversation was the test's).
+fn bin() -> Command {
+    let mut c = Command::new(BIN);
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        if k.starts_with("OCTOMUX_") || k.starts_with("ADE_") || k == "CLAUDE_CONFIG_DIR" || k == "CODEX_HOME" {
+            c.env_remove(k);
+        }
+    }
+    c
 }
 
 fn rand_u16() -> u16 {
@@ -468,7 +482,7 @@ fn session_start_hook_updates_agent_id_and_activity_flows() {
     let id = r["session"]["id"].as_str().unwrap().to_string();
 
     let hook = |event: &str, payload: Value| {
-        let mut c = Command::new(BIN)
+        let mut c = bin()
             .args(["hook", event])
             .env("OCTOMUX_HOME", &e.home)
             .env("OCTOMUX_SESSION_ID", &id)
@@ -626,6 +640,41 @@ fn enclosing_agent_env_does_not_leak_into_sessions() {
 }
 
 #[test]
+fn activity_is_the_screen_changing_not_output() {
+    // A quiet session stays quiet when its program repaints the same screen (Claude Code does every half hour),
+    // when it is resized (opened elsewhere, the window), and for output that shows nothing (a title).
+    let e = Env::new();
+    let p = e.project();
+    let h = e.home.display().to_string();
+    let script = e.home.join("paint.sh");
+    std::fs::write(&script, format!(
+        "#!/bin/sh\nwait_for() {{ while [ ! -f {h}/$1 ]; do sleep 0.05; done; }}\n\
+         printf '\\033[H\\033[2Jhello\\r\\n'\nwait_for step1\nprintf '\\033[H\\033[2Jhello\\r\\n'\n\
+         wait_for step2\nprintf '\\033]0;a title\\007'\nwait_for step3\nprintf 'world\\r\\n'\nsleep 60\n")).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let r = e.call("session.create", json!({ "project_id": p, "command": script.display().to_string() }));
+    let id = r["session"]["id"].as_str().unwrap().to_string();
+    e.wait_screen(&id, "hello");
+    let at = |e: &Env| e.session(&id)["last_activity_at"].as_u64().unwrap();
+    let step = |n: u32| {
+        std::thread::sleep(Duration::from_millis(1200)); // a new second, so a bump would show
+        std::fs::write(e.home.join(format!("step{n}")), "").unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+    };
+    std::thread::sleep(Duration::from_millis(800));
+    let quiet = at(&e);
+    step(1);
+    assert_eq!(at(&e), quiet, "the same screen painted again");
+    let (_s, _) = attach(&e.home, &id, 70, 20);
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(at(&e), quiet, "a resize");
+    step(2);
+    assert_eq!(at(&e), quiet, "a title, after the resize");
+    step(3);
+    wait_until(Duration::from_secs(5), || at(&e) > quiet);
+}
+
+#[test]
 fn dock_action_runs_command_once_and_restores_as_shell() {
     let mut e = Env::new();
     let p = e.project();
@@ -672,7 +721,7 @@ fn statusline_reports_usage_and_passes_through_user_statusline() {
         "context_window": { "context_window_size": 200000, "used_percentage": 8, "current_usage": { "input_tokens": 16000 } }
     });
     let run = |cfg: &Path| {
-        let mut c = std::process::Command::new(BIN)
+        let mut c = bin()
             .arg("statusline")
             .env("OCTOMUX_HOME", &e.home)
             .env("OCTOMUX_SESSION_ID", &id)
@@ -729,7 +778,7 @@ fn stdio_bridge_speaks_the_control_protocol() {
     // What `ssh host ade stdio` does on the remote side: relay NDJSON to the daemon.
     let e = Env::new();
     let p = e.project();
-    let mut c = std::process::Command::new(BIN)
+    let mut c = bin()
         .arg("stdio")
         .env("OCTOMUX_HOME", &e.home)
         .stdin(std::process::Stdio::piped())
@@ -841,7 +890,7 @@ fn agent_title_comes_from_the_transcript() {
     let id = r["session"]["id"].as_str().unwrap().to_string();
     let tp = e.home.join("conv.jsonl");
     std::fs::write(&tp, "{\"type\":\"user\",\"message\":{\"content\":\"selam\"}}\n").unwrap();
-    let mut c = Command::new(BIN)
+    let mut c = bin()
         .args(["hook", "SessionStart"])
         .env("ADE_HOME", &e.home)
         .env("ADE_SESSION_ID", &id) // pre-rename env names still work
@@ -1049,7 +1098,7 @@ fn tasks_are_stored_broadcast_and_go_with_their_project() {
 }
 
 fn cli(e: &Env, args: &[&str]) -> (bool, String) {
-    let o = Command::new(BIN).args(args).env("OCTOMUX_HOME", &e.home).output().unwrap();
+    let o = bin().args(args).env("OCTOMUX_HOME", &e.home).output().unwrap();
     (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
 }
 
@@ -1090,7 +1139,7 @@ struct Mcp {
 
 impl Mcp {
     fn new(e: &Env, session: &str) -> Mcp {
-        let mut child = Command::new(BIN)
+        let mut child = bin()
             .args(["mcp", "--session", session])
             .env("OCTOMUX_HOME", &e.home)
             .stdin(Stdio::piped())
