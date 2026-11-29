@@ -116,8 +116,9 @@ command hosts take any prefix that reaches the other side, e.g. `docker exec -i 
 
 ## iPhone
 
-Octomux for iPhone (in development) is a remote control for this Mac: which agent needs you, answering it, its
-chat or its real terminal, new sessions and changes.
+Octomux for iPhone (coming to TestFlight) is a remote control for this Mac: which agent needs you, answering it,
+its chat or its real terminal, new sessions and changes. It also brings a Live Activity, home and lock screen
+widgets, an Apple Watch app and a Share extension (a link, text or images start a session).
 
 1. Settings → Mobile → **Show Code**. This turns phone connections on: the daemon listens on port 47821 (TLS) on
    your network.
@@ -133,6 +134,22 @@ uncommitted changes of a session's folder, can type into sessions and start new 
 their command, arguments or environment. Notifications (needs input, finished, error) are sealed for the phone
 before they leave the Mac; the push service only passes them on to Apple. Pairings and failed attempts are logged
 in `mobile/audit.log` in the data folder.
+
+If the Mac's address changes (another network, a new VPN), the phone tries every address it knows at once and
+then looks for the Mac on the local network (Bonjour); the Mac also tells the phone its current addresses each
+time it connects. iOS asks once for Local Network access; without it the phone can only use a VPN address.
+
+Settings → Mobile also chooses what reaches the phone:
+
+- **Needs input**, **Finished** and **Error** notifications. A needs-input notification shows what the agent wants
+  (its question, the command or the edit) and can be answered from the lock screen.
+- **Not while I'm at this Mac** (on by default): while you're using the Mac (input in the last two minutes, screen
+  unlocked), a waiting agent's notification waits until you step away and is dropped if you answer first;
+  finished turns and errors aren't sent.
+- **Usage limits**: once when an agent's 5-hour or weekly limit passes 90%, and once when it has reset.
+
+The Live Activity and widgets are updated by the Mac while the app is closed. The Live Activity's content can't be
+encrypted for the phone, so it carries counts only; the phone's Settings → Lock Screen can add session titles.
 
 The phone draws a terminal at the session's own size and never resizes it; your Mac's pane stays as it is.
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0
+
+- **Octomux for iPhone** (coming to TestFlight): a remote control for this Mac. See which agent needs you, read
+  its chat, answer a permission prompt (from the app or the lock screen), review its changes, open its terminal and
+  start new sessions. Live Activity, widgets, an Apple Watch app and a Share extension come with it.
+  - **Settings → Mobile** turns phone connections on (off by default), shows the pairing code (a QR code and four
+    emoji to compare), asks you to allow each new phone, lists paired phones and revokes them.
+  - The phone talks to the Mac directly, over your network or a VPN such as Tailscale, with TLS and the
+    certificate pinned at pairing. No account; nothing about your sessions leaves the Mac except notifications,
+    which are encrypted for your phone first.
+  - Choose what reaches the phone: needs input, finished, error, usage limits (once past 90%, once reset), and
+    **Not while I'm at this Mac**, on by default.
+  - The phone finds the Mac again when its address changes: the Mac sends its current addresses to the phone and
+    announces itself on the local network (Bonjour).
+- **Chat view**: Claude, Codex and Antigravity transcripts are now read by a library the Mac and the phone share;
+  the chat looks and works as before.
+
 ## 0.6.1
 
 - **Codex sessions keep their name**: newer Codex versions title the terminal with the project folder, which

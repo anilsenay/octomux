@@ -31,6 +31,9 @@
 - **Your agents, unwrapped.** Claude Code, Codex, Antigravity and any other CLI agent run as themselves, with your
   own config and login. Octomux owns the terminal, not the agent. Optional chat view for Claude, Codex and
   Antigravity sessions.
+- **Your agents, in your pocket.** Octomux for iPhone pairs with your Mac by QR code: see which agent needs you,
+  read its chat, answer a permission prompt (even from the lock screen), review changes and start new sessions.
+  Live Activity, widgets and Apple Watch too. [More below.](#iphone)
 - **Usage at a glance.** 5-hour and weekly limits for Claude, Codex and Antigravity in the status bar.
 - **Remote hosts.** Run the daemon on a Linux box over SSH and keep its sessions next to your local ones.
 - **Fast and native.** Swift + AppKit, GPU-rendered terminals by [libghostty](https://github.com/ghostty-org/ghostty),
@@ -50,6 +53,27 @@ through translucent terminals. Pick them in Settings → Appearance or with ⌘K
 <p align="center">
   <img src="docs/assets/dark-light.png" alt="The default theme without a scene, dark on the left and light on the right" width="880" />
 </p>
+
+## iPhone
+
+<p align="center">
+  <img src="docs/assets/iphone.png" alt="Octomux for iPhone: Home with two agents waiting, an agent asking to edit a file with Allow, Always and Deny, and the session's changes" width="760" />
+</p>
+
+Octomux for iPhone is a remote control for the Mac you're working on. It talks to your Mac directly, over your
+network or a VPN such as Tailscale: no account, no server holding your sessions.
+
+- **Who needs you**: agents waiting, working and done across workspaces, with your usage limits.
+- **Answer from anywhere**: the agent's question or the command it wants to run, with Allow / Always / Deny, in
+  the app or right on the notification. Not while you're at your Mac, unless you want it.
+- **Chat, changes, terminal**: read a session as a chat, send it a message (with screenshots), see its changes
+  and diffs, or open its real terminal.
+- **Start sessions**: pick a workspace, project and agent, or share a link, text or images to Octomux.
+- **On your lock screen and wrist**: a Live Activity, home and lock screen widgets, and an Apple Watch app.
+
+The iPhone app is coming to TestFlight. To pair: Settings → Mobile → **Show Code** on the Mac, scan it with the
+phone, check the four emoji match and **Allow** the phone on the Mac. See [the guide](docs/GUIDE.md#iphone) for
+the details.
 
 ## Install
 
@@ -115,6 +139,11 @@ Octomux is local-first: no account, no analytics, no telemetry. Your sessions, p
 SQLite database in `~/Library/Application Support/Octomux/`. Octomux itself only goes online to check for
 updates (a plain download of the update feed, no system profile) and when you import a scene from a URL. Your agents talk to
 their own providers exactly as they would in any other terminal.
+
+With phone connections on (off by default), the Mac talks to your paired iPhone over TLS with a certificate pinned
+at pairing. Notifications are encrypted for your phone before they leave the Mac and pass through a small relay
+to Apple; the Live Activity on the lock screen carries only counts unless you turn titles on. See
+[octomux.dev/privacy](https://octomux.dev/privacy).
 
 ## Build from source
 
