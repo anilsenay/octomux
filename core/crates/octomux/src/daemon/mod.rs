@@ -491,7 +491,16 @@ impl Daemon {
         let screen = HolderClient::request(&self.paths, id, &HolderRequest::ScreenText)?;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = if text.ends_with(char::is_whitespace) { text } else { format!("{text} ") };
-        let claude = self.with_session(id, |s| s.agent_app.as_deref() == Some("claude-code")) == Some(true);
+        // Claude Code: what it reported itself as, or else the profile the session was started with (a session
+        // started from a Claude profile doesn't always report its app).
+        let claude = {
+            let st = self.state.lock().unwrap();
+            st.sessions.iter().find(|s| s.id == id).is_some_and(|s| match s.agent_app.as_deref() {
+                Some(app) => app == "claude-code",
+                None => s.profile_id.as_ref().and_then(|pid| st.profiles.iter().find(|p| &p.id == pid))
+                    .is_some_and(|p| p.kind == octomux_proto::control::AgentKind::Claude),
+            })
+        };
         let data = match typed_for_claude(&text) {
             Some(typed) if claude => typed,
             _ if screen["bracketed_paste"].as_bool() == Some(true) => format!("\x1b[200~{text}\x1b[201~"),
@@ -2351,6 +2360,13 @@ impl Daemon {
                     self.emit(&event, data);
                 }
                 Ok(out.reply)
+            }
+            // Types a message and presses Enter, as the phone sends one (`octomux ctl session.send`).
+            "session.send" => {
+                let id = req("id")?;
+                let text = req("text")?;
+                self.type_text(&id, &text)?;
+                Ok(json!({ "ok": true }))
             }
             "session.screen_text" => {
                 let id = req("id")?;

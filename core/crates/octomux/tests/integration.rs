@@ -713,6 +713,27 @@ fn an_older_holders_repaint_is_not_activity() {
 }
 
 #[test]
+fn a_message_reaches_claude_typed() {
+    // Started from a Claude profile, before Claude reported its app: the message is typed (Option+Enter between
+    // lines, a space at the end), not a bracketed paste, which Claude hands to the model as pasted content.
+    let e = Env::new();
+    let p = e.project();
+    let got = e.home.join("got");
+    let script = e.home.join("claude.sh");
+    std::fs::write(&script, format!(
+        "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2004hready\\r\\n'\nhead -c 32 > {}\nsleep 30\n", got.display())).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let prof = e.call("profile.create", json!({ "name": "c", "kind": "claude", "command": script, "via_login_shell": false }));
+    let id = e.call("session.create", json!({ "project_id": p, "profile_id": prof["id"] }))["session"]["id"].as_str().unwrap().to_string();
+    e.wait_screen(&id, "ready");
+    assert!(e.session(&id)["agent_app"].is_null());
+    e.call("session.send", json!({ "id": id, "text": "first line\nsecond @/tmp/a.png" }));
+    // 32 bytes: the text typed, its space, and Enter.
+    wait_until(Duration::from_secs(5), || std::fs::metadata(&got).map(|m| m.len() >= 32).unwrap_or(false));
+    assert_eq!(std::fs::read(&got).unwrap(), b"first line\x1b\rsecond @/tmp/a.png \r");
+}
+
+#[test]
 fn dock_action_runs_command_once_and_restores_as_shell() {
     let mut e = Env::new();
     let p = e.project();
