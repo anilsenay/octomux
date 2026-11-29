@@ -214,8 +214,14 @@ pub fn pairing_emoji(fp: &str, token: &str) -> Vec<&'static str> {
     h.as_ref()[..4].iter().map(|b| EMOJI[*b as usize % EMOJI.len()]).collect()
 }
 
-/// The Mac's name as people know it ("Anıl's MacBook Pro"), else its host name.
+/// The Mac's name as people know it ("Jane's MacBook Pro"), else its host name. `OCTOMUX_HOST_NAME` sets it
+/// (screenshots of the fixture world).
 pub fn host_name() -> String {
+    if let Ok(n) = std::env::var("OCTOMUX_HOST_NAME") {
+        if !n.is_empty() {
+            return n;
+        }
+    }
     if let Ok(o) = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output() {
         let n = String::from_utf8_lossy(&o.stdout).trim().to_string();
         if o.status.success() && !n.is_empty() {
