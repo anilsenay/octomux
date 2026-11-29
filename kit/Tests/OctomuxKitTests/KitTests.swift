@@ -22,6 +22,18 @@ final class KitTests: XCTestCase {
         XCTAssertNil(AgentDigest.make(p.items, waiting: true).pending)
     }
 
+    func testMessageSentWhileClaudeWorks() {
+        // Claude takes it into the running turn and writes it as an attachment: in the chat as yours, in order.
+        let p = TranscriptParser()
+        p.feed(line(["type": "user", "message": ["role": "user", "content": "first"]]))
+        p.feed(line(["type": "assistant", "message": ["role": "assistant", "content": [["type": "text", "text": "Working on it."]]]]))
+        p.feed(line(["type": "queue-operation", "operation": "enqueue", "content": "and this"]))
+        p.feed(line(["type": "attachment", "attachment": ["type": "queued_command", "prompt": "and this", "commandMode": "prompt", "humanTurn": true]]))
+        p.feed(line(["type": "attachment", "attachment": ["type": "queued_command", "prompt": "/compact", "commandMode": "bash"]]))
+        XCTAssertEqual(p.items.map(\.kind), [.user, .assistant, .user])
+        XCTAssertEqual(p.items.last?.text, "and this")
+    }
+
     func testPartialLinesWait() {
         let p = TranscriptParser()
         let l = line(["type": "user", "message": ["role": "user", "content": "hi"]])

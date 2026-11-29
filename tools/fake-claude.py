@@ -122,7 +122,9 @@ def ask_permission(target):
     status("done")
 
 def handle(text):
+    # As Claude: it says it works a moment before the message is in its transcript.
     status("working")
+    time.sleep(2.5)
     w({"type": "user", "message": {"role": "user", "content": text}})
     time.sleep(0.6)
     if "edit" in text.lower():
@@ -131,7 +133,17 @@ def handle(text):
     m = re.search(r"run (\d+) steps", text.lower())
     if m:
         # Commands one after another, a second apart (the chat's last row grows while you type).
-        for i in range(int(m.group(1))):
+        taken = []
+        n = int(m.group(1))
+        for i in range(n):
+            # A message typed meanwhile: taken into this turn, as Claude does (an attachment, not a user line),
+            # at its last step (Claude takes it between tool calls; till then the phone shows it queued).
+            if i == n - 1 and select.select([fd], [], [], 0)[0]:
+                line = read_line() or ""
+                t = re.sub(r"\x1b\[20[01]~", "", line).strip()
+                if t:
+                    w({"type": "attachment", "attachment": {"type": "queued_command", "prompt": t, "commandMode": "prompt", "humanTurn": True}})
+                    taken.append(t)
             tid = "step-" + uuid.uuid4().hex[:8]
             w({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": f"echo step {i + 1}"}}]}})
             time.sleep(0.5)

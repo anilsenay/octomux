@@ -104,6 +104,14 @@ public final class TranscriptParser {
         }
         if type == "turn_context", let p = o["payload"] as? [String: Any], let m = p["model"] as? String { ctx.model = m; return }
         if (o["isMeta"] as? Bool) == true || (o["isSidechain"] as? Bool) == true { return }
+        // A message you sent while Claude worked: it takes it into the running turn and writes it as an
+        // attachment, not a user line (it was missing from the chat, and the phone kept it "Queued").
+        if type == "attachment", let a = o["attachment"] as? [String: Any], (a["type"] as? String) == "queued_command",
+           (a["commandMode"] as? String ?? "prompt") == "prompt" {
+            let prompt = (a["prompt"] as? String) ?? ((a["prompt"] as? [[String: Any]]) ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
+            appendUser(prompt, &out)
+            return
+        }
         guard let msg = o["message"] as? [String: Any] else { return }
         switch type {
         case "user":
