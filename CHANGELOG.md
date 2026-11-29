@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1
+
+- **"Last active" means the screen changed.** Sessions you hadn't touched in a while showed as active "now" (in
+  the Agents panel and on the phone) when their program merely repainted the same screen, such as Claude Code every
+  half hour, or redrew itself after a resize (opening it, switching workspaces, resizing the window). Now only a
+  change on screen counts. Sessions already running before this update get the same treatment from the daemon.
+  "Stop idle agents" after 30 minutes or more now works as intended; those repaints kept resetting it.
+
 ## 0.7.0
 
 - **Octomux for iPhone** (coming to TestFlight): a remote control for this Mac. See which agent needs you, read
