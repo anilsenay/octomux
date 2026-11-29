@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.3
+
+- **Chat view**: a message you send while Claude is working shows in the chat. Claude takes it into the running
+  turn and records it differently, so it was missing from the chat (and stayed "Queued" on the phone).
+
 ## 0.7.2
 
 - **Messages from the phone** reach a session started from a Claude profile as you wrote them too (0.7.1 missed
