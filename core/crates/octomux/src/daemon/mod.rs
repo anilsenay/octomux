@@ -35,6 +35,9 @@ pub struct Daemon {
     store: Mutex<Store>,
     subs: Mutex<Vec<Sender<String>>>,
     monitored: Mutex<HashSet<String>>,
+    /// Sessions whose holder predates `screen_activity` (it reports any output): their visible text as last seen,
+    /// so a repaint of the same screen isn't activity there either. Gone once those holders are.
+    legacy_screens: Mutex<HashMap<String, Option<u64>>>,
     spawning: Mutex<HashSet<String>>,
     /// First message for agent sessions about to be spawned (`session.create` `prompt`).
     prompts: Mutex<HashMap<String, String>>,
@@ -269,6 +272,7 @@ pub fn run(paths: Paths) -> Result<()> {
         store: Mutex::new(store),
         subs: Mutex::new(Vec::new()),
         monitored: Mutex::new(HashSet::new()),
+        legacy_screens: Mutex::new(HashMap::new()),
         spawning: Mutex::new(HashSet::new()),
         prompts: Mutex::new(HashMap::new()),
         mobile: mobile::Mobile::default(),
@@ -716,6 +720,12 @@ impl Daemon {
         if !self.monitored.lock().unwrap().insert(id.to_string()) {
             return;
         }
+        let legacy = std::fs::read_to_string(self.paths.holder_info(id)).ok()
+            .and_then(|t| serde_json::from_str::<octomux_proto::HolderInfo>(&t).ok())
+            .is_some_and(|i| !i.screen_activity);
+        if legacy {
+            self.legacy_screens.lock().unwrap().insert(id.to_string(), None);
+        }
         let d = self.clone();
         let id = id.to_string();
         std::thread::spawn(move || {
@@ -737,6 +747,7 @@ impl Daemon {
                 }
             }
             d.monitored.lock().unwrap().remove(&id);
+            d.legacy_screens.lock().unwrap().remove(&id);
             d.on_holder_gone(&id, exited);
         });
     }
@@ -1395,6 +1406,28 @@ impl Daemon {
         }
     }
 
+    /// For a holder that reports any output as activity (started by an older build): whether its visible text
+    /// changed since the last report. The first report only takes the picture to compare with. Newer holders
+    /// compare themselves: always true for them.
+    fn legacy_screen_changed(&self, id: &str) -> bool {
+        if !self.legacy_screens.lock().unwrap().contains_key(id) {
+            return true;
+        }
+        let Ok(v) = HolderClient::request(&self.paths, id, &HolderRequest::ScreenText) else { return true };
+        let h = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v["text"].as_str().unwrap_or("").hash(&mut h);
+            v["alt"].as_bool().hash(&mut h);
+            h.finish()
+        };
+        let mut m = self.legacy_screens.lock().unwrap();
+        let Some(last) = m.get_mut(id) else { return true };
+        let changed = last.is_some_and(|l| l != h);
+        *last = Some(h);
+        changed
+    }
+
     fn set_activity(&self, id: &str, new: Activity) {
         if new == Activity::Done {
             // Fresh, for the notification: the count from a second ago could still hold the turn's last command.
@@ -1605,6 +1638,9 @@ impl Daemon {
                 }
             }
             HolderEvent::Activity => {
+                if !self.legacy_screen_changed(id) {
+                    return;
+                }
                 let now = util::now_secs();
                 let mut st = self.state.lock().unwrap();
                 if let Some(s) = st.sessions.iter_mut().find(|s| s.id == id) {

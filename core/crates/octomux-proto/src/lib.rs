@@ -214,6 +214,9 @@ pub struct HolderInfo {
     /// None at a prompt, for sessions that run a program directly, and from older holders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<String>,
+    /// It reports activity only when its screen changes (older holders: on any output).
+    #[serde(default)]
+    pub screen_activity: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

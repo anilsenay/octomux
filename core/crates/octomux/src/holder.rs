@@ -481,6 +481,9 @@ struct Shared {
     /// We started the user's interactive login shell (a terminal session, no command). Agents and
     /// commands are never repainted.
     interactive_shell: bool,
+    /// Tests: behave as holders before `screen_activity` did (any output is activity), for the daemon's
+    /// handling of those (`OCTOMUX_HOLDER_LEGACY_ACTIVITY`).
+    legacy_activity: bool,
 }
 
 impl Shared {
@@ -497,6 +500,7 @@ impl Shared {
             boot_time: self.boot_time,
             exited: inner.exited.as_ref().and_then(|e| e.code),
             foreground: if inner.exited.is_none() && self.interactive_shell { self.foreground_program() } else { None },
+            screen_activity: !self.legacy_activity,
         }
     }
 
@@ -551,7 +555,12 @@ impl Shared {
             if inner.exited.is_some() {
                 return;
             }
-            if !activity_due(&mut inner, Instant::now()) {
+            let due = if shared.legacy_activity {
+                std::mem::take(&mut inner.dirty)
+            } else {
+                activity_due(&mut inner, Instant::now())
+            };
+            if !due {
                 continue;
             }
             Self::broadcast_locked(&mut inner, |r| r == Role::Monitor, &Frame::json(Kind::Event, &HolderEvent::Activity));
@@ -767,6 +776,7 @@ pub fn run(paths: Paths, args: HolderArgs) -> Result<()> {
         boot_time: util::boot_time(),
         resync: Mutex::new(None),
         interactive_shell: args.argv.is_empty(),
+        legacy_activity: std::env::var_os("OCTOMUX_HOLDER_LEGACY_ACTIVITY").is_some(),
     });
 
     let listener = UnixListener::bind(&sock_path).with_context(|| format!("bind {}", sock_path.display()))?;

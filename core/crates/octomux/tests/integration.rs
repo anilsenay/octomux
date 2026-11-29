@@ -38,8 +38,13 @@ impl Env {
     }
 
     fn start_daemon(&mut self) {
+        self.start_daemon_with(&[]);
+    }
+
+    fn start_daemon_with(&mut self, env: &[(&str, &str)]) {
         let child = bin()
             .arg("daemon")
+            .envs(env.iter().copied())
             .env("OCTOMUX_HOME", &self.home)
             .env("CLAUDE_CODE_CHILD_SESSION", "1")
             .env("CLAUDECODE", "1")
@@ -671,6 +676,39 @@ fn activity_is_the_screen_changing_not_output() {
     step(2);
     assert_eq!(at(&e), quiet, "a title, after the resize");
     step(3);
+    wait_until(Duration::from_secs(5), || at(&e) > quiet);
+}
+
+#[test]
+fn an_older_holders_repaint_is_not_activity() {
+    // A holder started by an older build reports any output: the daemon compares its screen text itself.
+    let mut e = Env::new();
+    e.kill_daemon();
+    e.start_daemon_with(&[("OCTOMUX_HOLDER_LEGACY_ACTIVITY", "1")]);
+    let p = e.project();
+    let h = e.home.display().to_string();
+    let script = e.home.join("paint.sh");
+    std::fs::write(&script, format!(
+        "#!/bin/sh\nwait_for() {{ while [ ! -f {h}/$1 ]; do sleep 0.05; done; }}\n\
+         printf '\\033[H\\033[2Jhello\\r\\n'\nwait_for step1\nprintf '\\033[H\\033[2Jhello\\r\\n'\n\
+         wait_for step2\nprintf 'world\\r\\n'\nsleep 60\n")).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let r = e.call("session.create", json!({ "project_id": p, "command": script.display().to_string() }));
+    let id = r["session"]["id"].as_str().unwrap().to_string();
+    e.wait_screen(&id, "hello");
+    let info: Value = serde_json::from_str(&std::fs::read_to_string(e.home.join(format!("run/{id}.json"))).unwrap()).unwrap();
+    assert_eq!(info["screen_activity"], false, "an older holder's info");
+    let at = |e: &Env| e.session(&id)["last_activity_at"].as_u64().unwrap();
+    let step = |n: u32| {
+        std::thread::sleep(Duration::from_millis(1200));
+        std::fs::write(e.home.join(format!("step{n}")), "").unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+    };
+    std::thread::sleep(Duration::from_millis(800));
+    let quiet = at(&e);
+    step(1);
+    assert_eq!(at(&e), quiet, "the same screen painted again");
+    step(2);
     wait_until(Duration::from_secs(5), || at(&e) > quiet);
 }
 
