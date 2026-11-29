@@ -158,6 +158,17 @@ fn is_agent_app(app: &str) -> bool {
     matches!(app, "claude-code" | "claude" | "codex" | "antigravity" | "gemini" | "opencode" | "pi" | "amp" | "cursor-agent" | "copilot" | "kimi" | "kiro" | "grok")
 }
 
+/// A message for Claude Code as keystrokes, not a paste: Claude folds a long paste into "[Pasted text]" and hands
+/// it to the model as pasted content (someone else's words), not as what you wrote. Each line break is
+/// Option+Enter (a new line in its prompt), tabs are spaces (Tab completes). None when the first key means
+/// something else in an empty prompt (`!` shell, `?` shortcuts, `#` memory): sent as a paste as before.
+fn typed_for_claude(text: &str) -> Option<String> {
+    if text.starts_with(['!', '?', '#']) || text.contains('\x1b') {
+        return None;
+    }
+    Some(text.replace('\t', "    ").replace('\n', "\x1b\r"))
+}
+
 /// Display name for an OSC 7501 `app` ("claude-code" → "Claude Code").
 fn app_label(app: &str) -> String {
     match app {
@@ -474,9 +485,18 @@ impl Daemon {
 
     /// Types `text` into a session and presses Enter, the way the app sends a message: as a paste when the
     /// program takes bracketed paste (an agent's prompt), then Enter a moment later so it isn't part of it.
+    /// Claude Code gets it typed instead (see `typed_for_claude`). A space ends it: Enter right after an `@file`
+    /// (an image the phone attached) picked the file in Claude's completion menu and the message stayed unsent.
     fn type_text(&self, id: &str, text: &str) -> Result<()> {
         let screen = HolderClient::request(&self.paths, id, &HolderRequest::ScreenText)?;
-        let data = if screen["bracketed_paste"].as_bool() == Some(true) { format!("\x1b[200~{text}\x1b[201~") } else { text.to_string() };
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = if text.ends_with(char::is_whitespace) { text } else { format!("{text} ") };
+        let claude = self.with_session(id, |s| s.agent_app.as_deref() == Some("claude-code")) == Some(true);
+        let data = match typed_for_claude(&text) {
+            Some(typed) if claude => typed,
+            _ if screen["bracketed_paste"].as_bool() == Some(true) => format!("\x1b[200~{text}\x1b[201~"),
+            _ => text,
+        };
         let mut c = HolderClient::connect(&self.paths, id, Role::Control, 0, 0)?;
         c.send(&Frame::new(Kind::Input, data.into_bytes()))?;
         std::thread::sleep(Duration::from_millis(120));
@@ -2879,5 +2899,24 @@ mod title_tests {
         // Claude's own titles are untouched, also when they mention the project.
         assert_eq!(agent_title("Fix storefront checkout", &f).as_deref(), Some("Fix storefront checkout"));
         assert_eq!(agent_title("Claude Code", &f).as_deref(), Some("Claude Code"));
+    }
+}
+
+#[cfg(test)]
+mod typing_tests {
+    use super::typed_for_claude;
+
+    #[test]
+    fn claude_gets_a_message_typed() {
+        // Line breaks are Option+Enter (ESC CR), so they stay in the prompt and the message isn't a paste.
+        assert_eq!(typed_for_claude("first\nsecond ").as_deref(), Some("first\x1b\rsecond "));
+        assert_eq!(typed_for_claude("Türkçe: şığüöç\tİı ").as_deref(), Some("Türkçe: şığüöç    İı "));
+        // An image the phone attached, typed like the rest.
+        assert_eq!(typed_for_claude("look @/tmp/a.png ").as_deref(), Some("look @/tmp/a.png "));
+        // Keys that change the prompt's mode when typed first: a paste, as before.
+        for t in ["!ls ", "? ", "# note "] {
+            assert_eq!(typed_for_claude(t), None, "{t}");
+        }
+        assert_eq!(typed_for_claude("a\x1b[Bb "), None, "escape sequences in the text are never typed as keys");
     }
 }
