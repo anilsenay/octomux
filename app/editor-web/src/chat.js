@@ -462,6 +462,45 @@ function assistantEl(it) {
   return el;
 }
 function noteEl(it) { return $("div", "note", it.text); }
+// A slash command you ran (or a `!` shell line): on your side, with what it printed folded under it.
+function commandEl(it) {
+  const row = $("div", "cmdrow");
+  const chip = $("div", "cmd");
+  chip.append($("span", "cmdname", it.text || ""));
+  if (it.detail) chip.append($("span", "cmdargs", it.detail));
+  row.append(chip);
+  const out = it.result || "";
+  if (out) {
+    const key = "c:" + it.id;
+    const box = $("div", "cmdout");
+    box.append($("pre", null, out));
+    if (out.split("\n").length > 3 || out.length > 240) {
+      box.classList.add("clamp");
+      const more = $("button", "more", "Show all");
+      more.dataset.toggle = key;
+      box.append(more);
+      if (isOpen(key, false)) box.classList.add("open");
+    }
+    row.append(box);
+  }
+  return row;
+}
+// The conversation was summarized: a line across the chat and the summary folded under it.
+function compactEl(it) {
+  const el = $("div", "compact");
+  el.append($("div", "cline", it.detail ? `Conversation summarized · ${it.detail}` : "Conversation summarized"));
+  if (it.text) {
+    const key = "s:" + it.id;
+    const card = $("div", "csum");
+    const head = $("div", "chead");
+    head.append($("span", null, "Summary"), $("span", "ctoggle", "Open"));
+    head.dataset.toggle = key;
+    card.append(head, markdownEl(it.text));
+    if (isOpen(key, false)) card.classList.add("open");
+    el.append(card);
+  }
+  return el;
+}
 
 // Files the turn's edit tools changed, with lines added and removed (from the edits themselves, not git).
 function changedFiles(items) {
@@ -546,7 +585,8 @@ function buildTurns() {
   for (const id of state.order) {
     const it = state.items.get(id);
     if (!it) continue;
-    if (it.kind === "user") { cur = { key: it.id, user: it, items: [] }; turns.push(cur); continue; }
+    // A command you ran starts a turn as a message does.
+    if (it.kind === "user" || it.kind === "command") { cur = { key: it.id, user: it, items: [] }; turns.push(cur); continue; }
     if (!cur) { cur = { key: "start:" + it.id, user: null, items: [] }; turns.push(cur); }
     cur.items.push(it);
   }
@@ -566,7 +606,7 @@ function blocksOf(items) {
 function renderTurn(turn, isLast) {
   const el = $("div", "turn");
   el.dataset.key = turn.key;
-  if (turn.user) el.append(userEl(turn.user));
+  if (turn.user) el.append(turn.user.kind === "command" ? commandEl(turn.user) : userEl(turn.user));
   const live = isLast && state.working;
   const bs = blocksOf(turn.items);
   bs.forEach((b, i) => {
@@ -575,8 +615,9 @@ function renderTurn(turn, isLast) {
     else if (b.type === "assistant") el.append(assistantEl(b.item));
     else if (b.type === "tool") el.append(cardEl(b.item));
     else if (b.type === "note") el.append(noteEl(b.item));
+    else if (b.type === "compact") el.append(compactEl(b.item));
   });
-  if (!live && !(isLast && state.needsInput) && turn.user && turn.items.length) {
+  if (!live && !(isLast && state.needsInput) && turn.user && turn.user.kind === "user" && turn.items.length) {
     const ch = changesEl(turn);
     if (ch) el.append(ch);
     el.append(footerEl(turn));

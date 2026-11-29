@@ -4,6 +4,7 @@
 //! and serves the control API.
 
 pub mod agents;
+pub mod commands;
 pub mod integration;
 pub mod mobile;
 pub mod perms;
@@ -481,6 +482,25 @@ impl Daemon {
             store.put("task", &t.id, t)?;
         }
         Ok(())
+    }
+
+    /// The slash commands of a session's agent (its profile's kind and config folder, its project's own).
+    pub fn session_commands(&self, id: &str) -> Result<Vec<commands::Command>> {
+        let (kind, env, project) = {
+            let st = self.state.lock().unwrap();
+            let s = st.sessions.iter().find(|s| s.id == id).ok_or_else(|| anyhow!("no session {id}"))?;
+            let p = s.profile_id.as_ref().and_then(|pid| st.profiles.iter().find(|p| &p.id == pid));
+            let kind = match s.agent_app.as_deref() {
+                Some("claude-code") => AgentKind::Claude,
+                Some("codex") => AgentKind::Codex,
+                Some("antigravity") => AgentKind::Antigravity,
+                _ => p.map(|p| p.kind).unwrap_or(AgentKind::Generic),
+            };
+            let project = st.projects.iter().find(|pr| pr.id == s.project_id).map(|pr| std::path::PathBuf::from(&pr.path));
+            (kind, p.map(|p| p.env.clone()).unwrap_or_default(), project)
+        };
+        let config = commands::config_dir(kind, &env, &util::home_dir());
+        Ok(commands::list(kind, &config, project.as_deref()))
     }
 
     /// Types `text` into a session and presses Enter, the way the app sends a message: as a paste when the
@@ -2367,6 +2387,10 @@ impl Daemon {
                 let text = req("text")?;
                 self.type_text(&id, &text)?;
                 Ok(json!({ "ok": true }))
+            }
+            "session.commands" => {
+                let id = req("id")?;
+                Ok(json!({ "commands": self.session_commands(&id)? }))
             }
             "session.screen_text" => {
                 let id = req("id")?;

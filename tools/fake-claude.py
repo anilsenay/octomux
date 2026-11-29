@@ -121,7 +121,32 @@ def ask_permission(target):
     print(f"{G}⏺{N} {reply}")
     status("done")
 
+def command(text):
+    """A slash command, written down as Claude does: /compact leaves a boundary and its summary first, then the
+    command line and what it printed (with the colors and a hook's line Claude keeps)."""
+    name, _, args = text.partition(" ")
+    if name == "/compact":
+        status("working")
+        time.sleep(1.5)
+        w({"type": "system", "subtype": "compact_boundary", "content": None,
+           "compactMetadata": {"trigger": "manual", "preTokens": 779389, "postTokens": 26303}})
+        w({"type": "user", "isCompactSummary": True, "isVisibleInTranscriptOnly": True, "message": {"role": "user", "content":
+           "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n"
+           "Summary:\n1. **Primary Request and Intent**\n   The user asked to refactor the holder snapshot so reattaching keeps the shell history.\n"
+           "2. **Pending Tasks**\n   - Run the tests again."}})
+        out = "\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m\n\x1b[2mPostCompact [sh hook.sh] completed successfully: {}\x1b[22m"
+    else:
+        out = "Context Usage · fake-claude · 42k/200k tokens (21%)"
+    w({"type": "user", "isMeta": True, "message": {"role": "user", "content": "<local-command-caveat>The command below was run directly.</local-command-caveat>"}})
+    w({"type": "user", "message": {"role": "user", "content": f"<command-name>{name}</command-name>\n            <command-message>{name[1:]}</command-message>\n            <command-args>{args}</command-args>"}})
+    w({"type": "user", "message": {"role": "user", "content": f"<local-command-stdout>{out}</local-command-stdout>"}})
+    print(f"{D}{out}{N}")
+    status("done")
+
 def handle(text):
+    if text.startswith("/"):
+        command(text)
+        return
     # As Claude: it says it works a moment before the message is in its transcript.
     status("working")
     time.sleep(2.5)

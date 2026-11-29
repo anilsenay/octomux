@@ -1556,6 +1556,12 @@ impl PhoneConn {
                 let id = req("id")?;
                 d.dispatch("session.rename", &json!({ "id": id, "title": s("title").unwrap_or_default() }))
             }
+            // The `/` list of the composer: the agent's commands, skills and saved prompts.
+            "session.commands" => {
+                let id = req("id")?;
+                d.session_copy(&id)?;
+                Ok(json!({ "commands": d.session_commands(&id)? }))
+            }
             // A message to the agent: typed as the Mac app types it (a paste, then Enter).
             "session.send" => {
                 let id = req("id")?;

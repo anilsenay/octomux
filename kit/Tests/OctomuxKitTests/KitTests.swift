@@ -34,6 +34,35 @@ final class KitTests: XCTestCase {
         XCTAssertEqual(p.items.last?.text, "and this")
     }
 
+    func testCommandsAndCompaction() {
+        // As Claude writes them (this session's /compact): boundary, summary, the command, what it printed.
+        let p = TranscriptParser()
+        p.feed(line(["type": "assistant", "message": ["role": "assistant", "content": [["type": "text", "text": "0.7.0 is out."]]]]))
+        p.feed(line(["type": "system", "subtype": "compact_boundary", "content": NSNull(),
+                     "compactMetadata": ["trigger": "manual", "preTokens": 779389, "postTokens": 26303]]))
+        p.feed(line(["type": "user", "isCompactSummary": true, "isVisibleInTranscriptOnly": true, "message": ["role": "user", "content":
+            "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n<system-reminder>\n<tools-used-before-summary>Agent, Bash</tools-used-before-summary>\n</system-reminder>\nSummary:\n1. Primary Request and Intent"]]))
+        p.feed(line(["type": "user", "isMeta": true, "message": ["role": "user", "content": "<local-command-caveat>The command below was run directly</local-command-caveat>"]]))
+        p.feed(line(["type": "user", "message": ["role": "user", "content":
+            "<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args>Octomux: 0.7.0 is out</command-args>"]]))
+        p.feed(line(["type": "user", "message": ["role": "user", "content":
+            "<local-command-stdout>\u{1B}[2mCompacted (ctrl+o to see full summary)\u{1B}[22m\n\u{1B}[2mPostCompact [sh hook.sh] completed successfully: {}\u{1B}[22m</local-command-stdout>"]]))
+        XCTAssertEqual(p.items.map(\.kind), [.assistant, .command, .compact])
+        XCTAssertEqual(p.items[1].text, "/compact")
+        XCTAssertEqual(p.items[1].detail, "Octomux: 0.7.0 is out")
+        XCTAssertEqual(p.items[1].result, "Compacted (ctrl+o to see full summary)", "no colors, no hook lines")
+        XCTAssertEqual(p.items[2].detail, "779k → 26k tokens")
+        XCTAssertEqual(p.items[2].text, "1. Primary Request and Intent")
+        // A command with no arguments, a `!` line, and Codex's summary.
+        p.feed(line(["type": "user", "message": ["role": "user", "content": "<command-name>/context</command-name>\n<command-message>context</command-message>\n<command-args></command-args>"]]))
+        p.feed(line(["type": "user", "message": ["role": "user", "content": "<bash-input>git status</bash-input>"]]))
+        p.feed(line(["type": "user", "message": ["role": "user", "content": "<bash-stdout>On branch main</bash-stdout><bash-stderr></bash-stderr>"]]))
+        p.feed(line(["type": "compacted", "payload": ["message": "Earlier: the user asked for…"]]))
+        XCTAssertEqual(Array(p.items.suffix(3).map(\.text)), ["/context", "! git status", "Earlier: the user asked for…"])
+        XCTAssertEqual(p.items[p.items.count - 2].result, "On branch main")
+        XCTAssertEqual(p.items[p.items.count - 3].detail, "")
+    }
+
     func testPartialLinesWait() {
         let p = TranscriptParser()
         let l = line(["type": "user", "message": ["role": "user", "content": "hi"]])

@@ -2,7 +2,9 @@ import Foundation
 
 /// One row of an agent's chat, read from its own transcript (Claude, Codex or Antigravity JSONL).
 public struct ChatItem: Identifiable, Equatable, Sendable {
-    public enum Kind: String, Equatable, Sendable { case user, assistant, tool, thinking, note }
+    /// `command`: a slash command you ran (`text` "/compact", `detail` its arguments, `result` what it printed) or a
+    /// `!` shell line. `compact`: the conversation was summarized (`detail` "779k → 26k tokens", `text` the summary).
+    public enum Kind: String, Equatable, Sendable { case user, assistant, tool, thinking, note, command, compact }
     public let id: String
     public var kind: Kind
     public var text: String
@@ -94,6 +96,12 @@ public final class TranscriptParser {
         let start = out.count
         defer { stamp(&out, from: start) }
         if type == "response_item", let p = o["payload"] as? [String: Any] { ingestCodex(p, into: &out); return }
+        // Codex summarized the conversation (/compact or on its own): its summary, as Claude's.
+        if type == "compacted" {
+            let p = o["payload"] as? [String: Any] ?? [:]
+            out.append(ChatItem(id: newId(), kind: .compact, text: (p["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))
+            return
+        }
         if type == "event_msg", let p = o["payload"] as? [String: Any], (p["type"] as? String) == "token_count",
            let info = p["info"] as? [String: Any] {
             let last = info["last_token_usage"] as? [String: Any] ?? [:]
@@ -104,6 +112,24 @@ public final class TranscriptParser {
         }
         if type == "turn_context", let p = o["payload"] as? [String: Any], let m = p["model"] as? String { ctx.model = m; return }
         if (o["isMeta"] as? Bool) == true || (o["isSidechain"] as? Bool) == true { return }
+        // Claude summarized the conversation: a boundary with its token counts, then the summary as a user line
+        // (it read as a long message of yours).
+        if type == "system", (o["subtype"] as? String) == "compact_boundary" {
+            let m = o["compactMetadata"] as? [String: Any] ?? [:]
+            let (pre, post) = (Self.int(m["preTokens"]), Self.int(m["postTokens"]))
+            out.append(ChatItem(id: newId(), kind: .compact, text: "", detail: pre > 0 && post > 0 ? "\(Self.tokens(pre)) → \(Self.tokens(post)) tokens" : ""))
+            return
+        }
+        if type == "user", (o["isCompactSummary"] as? Bool) == true {
+            let text = Self.flatten((o["message"] as? [String: Any])?["content"])
+            let summary = Self.compactSummary(text)
+            if let i = out.indices.last(where: { out[$0].kind == .compact }), i >= out.count - 2, out[i].text.isEmpty {
+                out[i].text = summary
+            } else {
+                out.append(ChatItem(id: newId(), kind: .compact, text: summary))
+            }
+            return
+        }
         // A message you sent while Claude worked: it takes it into the running turn and writes it as an
         // attachment, not a user line (it was missing from the chat, and the phone kept it "Queued").
         if type == "attachment", let a = o["attachment"] as? [String: Any], (a["type"] as? String) == "queued_command",
@@ -270,14 +296,58 @@ public final class TranscriptParser {
     private func appendUser(_ raw: String, _ out: inout [ChatItem]) {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        // Slash commands and local command output show up as tagged text; keep them small.
-        if t.hasPrefix("<command-name>") || t.hasPrefix("<local-command") || t.hasPrefix("<command-message>") {
-            let name = t.components(separatedBy: "<command-name>").dropFirst().first?.components(separatedBy: "</command-name>").first ?? "command"
-            out.append(ChatItem(id: newId(), kind: .note, text: name))
+        // A slash command you ran (or a `!` shell line), and what it printed.
+        if let name = Self.tag(t, "command-name") ?? Self.tag(t, "bash-input").map({ "! " + $0 }) {
+            let item = ChatItem(id: newId(), kind: .command, text: name, detail: Self.tag(t, "command-args") ?? "")
+            // Claude writes /compact's line after the summary it made: before it, as you ran it.
+            if name == "/compact", let i = out.indices.last(where: { out[$0].kind == .compact }), i >= out.count - 1 {
+                out.insert(item, at: i)
+            } else {
+                out.append(item)
+            }
             return
         }
+        if let printed = Self.tag(t, "local-command-stdout") ?? Self.tag(t, "local-command-stderr") ?? Self.tag(t, "bash-stdout") ?? Self.tag(t, "bash-stderr") {
+            let clean = Self.commandOutput(printed)
+            if let i = out.indices.last(where: { out[$0].kind == .command }), i >= out.count - 3 {
+                if !clean.isEmpty { out[i].result = [out[i].result, clean].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n") }
+            } else if !clean.isEmpty {
+                out.append(ChatItem(id: newId(), kind: .note, text: clean))
+            }
+            return
+        }
+        if t.hasPrefix("<command-message>") || t.hasPrefix("<local-command") { return }
         if t.hasPrefix("[Request interrupted") { out.append(ChatItem(id: newId(), kind: .note, text: "Interrupted")); return }
         out.append(ChatItem(id: newId(), kind: .user, text: t))
+    }
+
+    /// The text between `<name>` and `</name>` (trimmed), if the tag is there.
+    static func tag(_ s: String, _ name: String) -> String? {
+        guard let a = s.range(of: "<\(name)>"), let b = s.range(of: "</\(name)>", range: a.upperBound..<s.endIndex) else { return nil }
+        return String(s[a.upperBound..<b.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// What a command printed, for reading: no terminal colors, no lines your hooks added ("PostCompact [cmd]
+    /// completed successfully: …").
+    static func commandOutput(_ s: String) -> String {
+        let plain = s.replacingOccurrences(of: #"\x1B\[[0-9;?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
+        return plain.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.contains("] completed successfully") && !$0.contains("] failed with") }
+            .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The summary Claude wrote, without its opening ("This session is being continued…").
+    static func compactSummary(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: #"<system-reminder>[\s\S]*?</system-reminder>"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix("This session is being continued"), let r = t.range(of: "\n\n") { t = String(t[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines) }
+        if t.hasPrefix("Summary:") { t = String(t.dropFirst("Summary:".count)) }
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 779389 → "779k", 1520696 → "1.5M".
+    public static func tokens(_ n: Int) -> String {
+        n >= 1_000_000 ? String(format: "%.1fM", Double(n) / 1_000_000) : n >= 1000 ? "\(n / 1000)k" : "\(n)"
     }
 
     /// The tool a Codex code-mode script calls first and its string arguments (`cmd`, `path`, …), read from

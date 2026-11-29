@@ -70,7 +70,7 @@ final class ChatParsingTests: XCTestCase {
             ["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": "t1", "content": "ok", "is_error": true]]]],
             ["type": "user", "message": ["role": "user", "content": "<command-name>/clear</command-name>"]],
         ]))
-        XCTAssertEqual(m.items.map(\.kind), [.user, .assistant, .tool, .note])
+        XCTAssertEqual(m.items.map(\.kind), [.user, .assistant, .tool, .command], "a slash command you ran")
         XCTAssertEqual(m.items[2].detail, "cargo test")
         XCTAssertEqual(m.items[2].result, "ok")
         XCTAssertTrue(m.items[2].failed)

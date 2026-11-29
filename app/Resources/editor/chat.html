@@ -174,6 +174,25 @@ pre.out.err { color: var(--red); }
 .chname { color: var(--text); white-space: nowrap; }
 .chdir { color: var(--text3); font-size: .9em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
 .note { color: var(--text3); font: 11.5px var(--mono); }
+.cmdrow { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; padding-left: 80px; }
+.cmd { display: flex; align-items: baseline; gap: 7px; max-width: 100%; padding: 6px 12px; border-radius: 10px; background: color-mix(in srgb, var(--amber) 11%, transparent); box-shadow: inset 0 0 0 0.7px color-mix(in srgb, var(--amber) 38%, transparent); }
+.cmdname { font: 600 12.5px var(--mono); color: var(--text); white-space: nowrap; }
+.cmdargs { color: var(--text2); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.cmdout { max-width: 100%; border-radius: 9px; padding: 7px 11px; background: var(--hover); box-shadow: inset 0 0 0 0.6px var(--border); }
+.cmdout pre { margin: 0; font: 11.5px/1.5 var(--mono); color: var(--text2); white-space: pre-wrap; word-break: break-word; user-select: text; }
+.cmdout.clamp pre { max-height: 4.6em; overflow: hidden; }
+.cmdout.clamp.open pre { max-height: none; }
+.cmdout .more { margin-top: 3px; font-size: 11px; color: var(--text3); }
+.cmdout.open .more { display: none; }
+.compact { display: flex; flex-direction: column; gap: 8px; margin: 6px 0; }
+.cline { display: flex; align-items: center; gap: 10px; font-size: 11.5px; font-weight: 600; color: color-mix(in srgb, var(--accent) 80%, var(--text)); white-space: nowrap; }
+.cline::before, .cline::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 55%, transparent), transparent); }
+.csum { border-radius: 10px; padding: 9px 13px; background: color-mix(in srgb, var(--accent) 8%, transparent); box-shadow: inset 0 0 0 0.6px color-mix(in srgb, var(--accent) 30%, transparent); }
+.chead { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; cursor: pointer; }
+.ctoggle { color: var(--text3); font-weight: 400; }
+.csum > :not(.chead) { max-height: 3.2em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 40%, transparent); color: var(--text2); margin-top: 4px; }
+.csum.open > :not(.chead) { max-height: none; -webkit-mask-image: none; color: var(--text); }
+.csum.open .ctoggle { font-size: 0; } .csum.open .ctoggle::after { content: "Close"; font-size: 12px; }
 .footer { display: flex; align-items: center; gap: 8px; color: var(--text3); font-size: 11.5px; min-height: 22px; }
 .footer .copybtn { opacity: 0; }
 .turn:hover .footer .copybtn { opacity: 1; }

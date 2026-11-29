@@ -89,6 +89,11 @@ final class ChatWebController: NSObject, WKScriptMessageHandler, WKNavigationDel
             if let r = it.result { d["result"] = r.count > 60_000 ? String(r.prefix(60_000)) + "\n…" : r }
             if !it.input.isEmpty, let data = it.input.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: data) { d["input"] = o }
         }
+        // A command's arguments and what it printed; a summary's token counts.
+        if it.kind == .command || it.kind == .compact {
+            d["detail"] = it.detail
+            if let r = it.result { d["result"] = r.count > 60_000 ? String(r.prefix(60_000)) + "\n…" : r }
+        }
         return d
     }
 
