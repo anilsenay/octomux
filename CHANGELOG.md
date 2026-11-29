@@ -7,6 +7,8 @@
   half hour, or redrew itself after a resize (opening it, switching workspaces, resizing the window). Now only a
   change on screen counts. Sessions already running before this update get the same treatment from the daemon.
   "Stop idle agents" after 30 minutes or more now works as intended; those repaints kept resetting it.
+- **Messages from the phone reach Claude Code as you wrote them.** A long message arrived folded as pasted text,
+  and one ending with an attached image could stay unsent in the prompt; both fixed.
 
 ## 0.7.0
 
