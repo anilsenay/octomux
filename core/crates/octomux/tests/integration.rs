@@ -45,6 +45,9 @@ impl Env {
             .env("CLAUDECODE", "1")
             .env("CLAUDE_CONFIG_DIR", "/should/not/leak")
             .env("OCTOMUX_NO_USAGE_PROBE", "1")
+            // zsh without the developer's own .zshrc/.zprofile: a wrapper started there (a terminal assistant
+            // that runs the shell in its own pty) changed exit codes and screens, so tests passed only in CI.
+            .env("ZDOTDIR", &self.home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
