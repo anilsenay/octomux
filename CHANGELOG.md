@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.4
+
+- **Chat view: commands and compaction.** A slash command you run (`/compact`, `/context`, your own commands)
+  shows as a command on your side with what it printed folded under it (no terminal colors, no hook lines).
+  `/compact` shows as a "Conversation summarized" line with the token counts and the summary folded under it;
+  the summary used to look like a long message from you. Codex's summaries show the same way.
+- **Phones**: typing `/` lists the agent's commands, your commands and skills; ones that open a menu (`/model`,
+  `/resume`…) open the terminal with the command typed.
+
 ## 0.7.3
 
 - **Chat view**: a message you send while Claude is working shows in the chat. Claude takes it into the running
