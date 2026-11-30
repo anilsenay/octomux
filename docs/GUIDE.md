@@ -116,7 +116,7 @@ command hosts take any prefix that reaches the other side, e.g. `docker exec -i 
 
 ## iPhone
 
-Octomux for iPhone (coming to TestFlight) is a remote control for this Mac: which agent needs you, answering it,
+Octomux for iPhone ([TestFlight beta](https://testflight.apple.com/join/M7g8QgQ9)) is a remote control for this Mac: which agent needs you, answering it,
 its chat or its real terminal, new sessions and changes. It also brings a Live Activity, home and lock screen
 widgets, an Apple Watch app and a Share extension (a link, text or images start a session).
 

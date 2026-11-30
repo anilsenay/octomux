@@ -71,7 +71,7 @@ network or a VPN such as Tailscale: no account, no server holding your sessions.
 - **Start sessions**: pick a workspace, project and agent, or share a link, text or images to Octomux.
 - **On your lock screen and wrist**: a Live Activity, home and lock screen widgets, and an Apple Watch app.
 
-The iPhone app is coming to TestFlight. To pair: Settings → Mobile → **Show Code** on the Mac, scan it with the
+Get the iPhone app from the [TestFlight beta](https://testflight.apple.com/join/M7g8QgQ9) (needs Octomux 0.7.4 or later on the Mac). To pair: Settings → Mobile → **Show Code** on the Mac, scan it with the
 phone, check the four emoji match and **Allow** the phone on the Mac. See [the guide](docs/GUIDE.md#iphone) for
 the details.
 
