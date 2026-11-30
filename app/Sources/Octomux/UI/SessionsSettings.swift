@@ -52,21 +52,19 @@ struct SessionsSettings: View {
             SettingRow("Stop idle agents", desc: mins == 0
                        ? "Agents keep running until you stop them."
                        : "An agent that finished its turn, has nothing running in the background and showed no output for \(Self.duration(mins)) is stopped. Resume picks up the same conversation.") {
-                Picker("", selection: Binding(get: { mins }, set: { model.setSetting("sessions.auto_stop_idle_mins", $0 == 0 ? nil : $0) })) {
-                    Text("Never").tag(0)
-                    ForEach([15, 30, 60, 120, 240], id: \.self) { Text("After \(Self.duration($0))").tag($0) }
+                DurationPicker(value: mins, presets: [15, 30, 60, 120, 240], units: [("minutes", 1), ("hours", 60)],
+                               label: { "After \(Self.duration($0))" }) {
+                    model.setSetting("sessions.auto_stop_idle_mins", $0 == 0 ? nil : $0)
                 }
-                .labelsHidden().fixedSize()
             }
             let hours = model.settingValue("sessions.close_stopped_after_hours", scope: "global")?.number ?? 0
             SettingRow("Close stopped agent tabs", desc: hours == 0
                        ? "Stopped agents keep their tab until you close it."
                        : "An agent tab that has been stopped or ended that long is closed; pinned tabs stay. The session stays in the sidebar, where Resume opens it again.") {
-                Picker("", selection: Binding(get: { Int(hours) }, set: { model.setSetting("sessions.close_stopped_after_hours", $0 == 0 ? nil : $0) })) {
-                    Text("Never").tag(0)
-                    Text("After 1 hour").tag(1); Text("After 8 hours").tag(8); Text("After 1 day").tag(24); Text("After 1 week").tag(168)
+                DurationPicker(value: Int(hours), presets: [1, 8, 24, 168], units: [("hours", 1), ("days", 24)],
+                               label: { "After \(Self.hoursText($0))" }) {
+                    model.setSetting("sessions.close_stopped_after_hours", $0 == 0 ? nil : $0)
                 }
-                .labelsHidden().fixedSize()
             }
         }
         SettingsFootnote(model.host.isRemote ? "Terminals are never stopped for being idle. These are the sessions on \(model.host.name)." : "Terminals are never stopped for being idle.")
@@ -136,7 +134,84 @@ struct SessionsSettings: View {
         (p / 100).formatted(.percent.precision(.fractionLength(p < 10 ? 1 : 0)))
     }
 
-    static func duration(_ mins: Int) -> String { mins < 60 ? "\(mins) min" : mins == 60 ? "1 hour" : "\(mins / 60) hours" }
+    static func duration(_ mins: Int) -> String {
+        if mins < 60 { return "\(mins) min" }
+        let h = mins / 60, m = mins % 60
+        let hours = h == 1 ? "1 hour" : "\(h) hours"
+        return m == 0 ? hours : "\(hours) \(m) min"
+    }
+
+    static func hoursText(_ h: Int) -> String {
+        if h == 168 { return "1 week" }
+        if h % 24 == 0 { return h == 24 ? "1 day" : "\(h / 24) days" }
+        return h == 1 ? "1 hour" : "\(h) hours"
+    }
+}
+
+/// "Never", a few presets and "Custom…" for a duration setting kept as a whole number of `units[0]`.
+/// Custom shows a number field and a unit picker beside the menu; a value that is no preset opens as custom.
+private struct DurationPicker: View {
+    let value: Int
+    let presets: [Int]
+    let units: [(name: String, factor: Int)]
+    let label: (Int) -> String
+    let set: (Int) -> Void
+
+    @State private var custom = false
+    @State private var amount = ""
+    @State private var unit = 0
+
+    private static let customTag = -1
+    private var isCustom: Bool { custom || (value != 0 && !presets.contains(value)) }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if isCustom {
+                TextField("", text: $amount, prompt: Text("0"))
+                    .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 52)
+                    .onChange(of: amount) { _, _ in commit() }
+                Picker("", selection: $unit) {
+                    ForEach(units.indices, id: \.self) { Text(units[$0].name).tag($0) }
+                }
+                .labelsHidden().fixedSize()
+                .onChange(of: unit) { _, _ in commit() }
+            }
+            Picker("", selection: Binding(get: { isCustom ? Self.customTag : value }, set: choose)) {
+                Text("Never").tag(0)
+                ForEach(presets, id: \.self) { Text(label($0)).tag($0) }
+                Divider()
+                Text("Custom…").tag(Self.customTag)
+            }
+            .labelsHidden().fixedSize()
+        }
+        .onAppear { if isCustom { seed(value) } }
+    }
+
+    private func choose(_ v: Int) {
+        if v == Self.customTag {
+            seed(value)
+            custom = true
+        } else {
+            custom = false
+            set(v)
+        }
+    }
+
+    /// Fills the field from `v`, in the largest unit that divides it evenly.
+    private func seed(_ v: Int) {
+        guard v > 0 else { amount = ""; unit = 0; return }
+        let i = units.indices.last { v % units[$0].factor == 0 } ?? 0
+        unit = i
+        amount = String(v / units[i].factor)
+    }
+
+    private func commit() {
+        let digits = amount.filter(\.isNumber)
+        if digits != amount { amount = digits; return }
+        guard let n = Int(digits), n > 0 else { return }
+        let v = n * units[unit].factor
+        if v != value { set(v) }
+    }
 }
 
 struct SessionUsage: Equatable {
