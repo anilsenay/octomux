@@ -63,6 +63,22 @@ final class KitTests: XCTestCase {
         XCTAssertEqual(p.items[p.items.count - 3].detail, "")
     }
 
+    func testClaudesOwnLinesAreNotYours() {
+        // A background task finished, a subagent's report, a notification taken mid-turn: Claude Code wrote them.
+        let p = TranscriptParser()
+        p.feed(line(["type": "user", "message": ["role": "user", "content": "review the repos"], "origin": ["kind": "human"], "promptSource": "typed"]))
+        p.feed(line(["type": "user", "promptSource": "system", "origin": ["kind": "task-notification", "producer": "session-task"], "message": ["role": "user", "content":
+            "<task-notification>\n<task-id>ae21</task-id>\n<status>completed</status>\n<summary>Agent \"Octofeed review\" finished</summary>\n<result>…</result>\n</task-notification>"]]))
+        p.feed(line(["type": "user", "promptSource": "system", "origin": ["kind": "peer", "from": "ae21"], "message": ["role": "user", "content": "Another Claude session sent a message: report"]]))
+        p.feed(line(["type": "attachment", "attachment": ["type": "queued_command", "prompt": "<task-notification><summary>Agent \"B\" finished</summary></task-notification>",
+                                                          "commandMode": "prompt", "origin": ["kind": "task-notification"]]]))
+        p.feed(line(["type": "user", "message": ["role": "user", "content": "<task-notification>\n<summary>Agent \"Old\" finished</summary>\n</task-notification>"]]))
+        XCTAssertEqual(p.items.map(\.kind), [.user, .note, .note])
+        XCTAssertEqual(p.items.map(\.text), ["review the repos", "Agent \"Octofeed review\" finished", "Agent \"Old\" finished"])
+        p.feed(line(["type": "user", "message": ["role": "user", "content": "\n\n<pasted_content id=\"755d\">\nTest\n\nDeneme \n</pasted_content id=\"755d\">\n"]]))
+        XCTAssertEqual(p.items.last?.text, "Test\n\nDeneme", "a long paste: the text, not its wrapper")
+    }
+
     func testPartialLinesWait() {
         let p = TranscriptParser()
         let l = line(["type": "user", "message": ["role": "user", "content": "hi"]])

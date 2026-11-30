@@ -120,6 +120,13 @@ public final class TranscriptParser {
             out.append(ChatItem(id: newId(), kind: .compact, text: "", detail: pre > 0 && post > 0 ? "\(Self.tokens(pre)) → \(Self.tokens(post)) tokens" : ""))
             return
         }
+        // A line Claude Code wrote itself (a background task finished, a subagent's report): not yours. A finished
+        // task is a small note; the rest stays out of the chat.
+        if type == "user", (o["promptSource"] as? String) == "system" || !Self.byYou(o["origin"]) {
+            let text = Self.flatten((o["message"] as? [String: Any])?["content"])
+            if let note = Self.taskNote(text) { out.append(ChatItem(id: newId(), kind: .note, text: note)) }
+            return
+        }
         if type == "user", (o["isCompactSummary"] as? Bool) == true {
             let text = Self.flatten((o["message"] as? [String: Any])?["content"])
             let summary = Self.compactSummary(text)
@@ -133,7 +140,7 @@ public final class TranscriptParser {
         // A message you sent while Claude worked: it takes it into the running turn and writes it as an
         // attachment, not a user line (it was missing from the chat, and the phone kept it "Queued").
         if type == "attachment", let a = o["attachment"] as? [String: Any], (a["type"] as? String) == "queued_command",
-           (a["commandMode"] as? String ?? "prompt") == "prompt" {
+           (a["commandMode"] as? String ?? "prompt") == "prompt", Self.byYou(a["origin"]) {
             let prompt = (a["prompt"] as? String) ?? ((a["prompt"] as? [[String: Any]]) ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
             appendUser(prompt, &out)
             return
@@ -294,7 +301,9 @@ public final class TranscriptParser {
     }
 
     private func appendUser(_ raw: String, _ out: inout [ChatItem]) {
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Pasted text Claude Code wrapped (a long paste): your words, without the wrapper.
+        let t = raw.replacingOccurrences(of: #"</?pasted_content( id="[^"]*")?>"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         // A slash command you ran (or a `!` shell line), and what it printed.
         if let name = Self.tag(t, "command-name") ?? Self.tag(t, "bash-input").map({ "! " + $0 }) {
@@ -317,8 +326,24 @@ public final class TranscriptParser {
             return
         }
         if t.hasPrefix("<command-message>") || t.hasPrefix("<local-command") { return }
+        if t.hasPrefix("<task-notification>") {
+            if let note = Self.taskNote(t) { out.append(ChatItem(id: newId(), kind: .note, text: note)) }
+            return
+        }
         if t.hasPrefix("[Request interrupted") { out.append(ChatItem(id: newId(), kind: .note, text: "Interrupted")); return }
         out.append(ChatItem(id: newId(), kind: .user, text: t))
+    }
+
+    /// Written by you: no origin (older transcripts), or a human one.
+    static func byYou(_ origin: Any?) -> Bool {
+        guard let o = origin as? [String: Any], let kind = o["kind"] as? String else { return true }
+        return kind == "human"
+    }
+
+    /// A background task's notification as a line ("Agent "Review" finished"); nil for other system lines.
+    static func taskNote(_ s: String) -> String? {
+        guard s.contains("<task-notification>") else { return nil }
+        return tag(s, "summary") ?? "A background task finished"
     }
 
     /// The text between `<name>` and `</name>` (trimmed), if the tag is there.
