@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.5
+
+- **Tell two profiles of one agent apart** (say `claude` and `claude-work`): in Settings → Agents, give a profile a
+  color, corner letters (up to two, e.g. W), or both. With a color alone the icon takes it; with letters, the
+  letters carry the color and the icon keeps its own. It shows wherever the session's icon does: sidebar, tabs,
+  split tabs, the Agents list, the + menu, notifications and the usage meters. Profiles with neither look as before.
+- **Settings → Sessions**: "Stop idle agents" and "Close stopped agent tabs" take a custom time (Custom…: a number
+  and minutes/hours, or hours/days).
+- **Markdown preview** fills its pane: the text column is centered on a wide pane instead of stopping at the left
+  with a dead strip on the right (where scrolling didn't work).
+- **Chat view**: lines Claude Code adds to the conversation itself (a background task finished, a subagent's report)
+  no longer show as messages from you; a finished task is a small note. A long paste shows its text.
+- **Antigravity** has its own tile in a split tab's icon stack.
+- **Phones**: how full the agent's context is (the Mac chat's ring); Antigravity's / commands in the list, and its
+  checkpoints shown as the conversation summarized.
+
 ## 0.7.4
 
 - **Chat view: commands and compaction.** A slash command you run (`/compact`, `/context`, your own commands)
