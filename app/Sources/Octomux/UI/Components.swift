@@ -192,6 +192,8 @@ struct PaneTile: View {
         case "gemini": return AnyShapeStyle(LinearGradient(colors: [Color(hex: "#4796E3"), Color(hex: "#9177C7"), Color(hex: "#CA6673")],
                                                            startPoint: .topLeading, endPoint: .bottomTrailing))
         case "terminal": return AnyShapeStyle(Color(hex: scheme == .dark ? "#5A5A63" : "#8A8A93"))
+        case "antigravity": return AnyShapeStyle(LinearGradient(colors: [Color(hex: "#4285F4"), Color(hex: "#34A853"), Color(hex: "#FBBC04"), Color(hex: "#EA4335")],
+                                                                startPoint: .topLeading, endPoint: .bottomTrailing))
         case "action": return AnyShapeStyle(T.green)
         default: return AnyShapeStyle(T.accent)
         }
@@ -207,6 +209,8 @@ struct PaneTile: View {
                         Image(nsImage: img).resizable().renderingMode(.template).interpolation(.high).aspectRatio(contentMode: .fit)
                             .foregroundStyle(.white).frame(width: size * 0.62, height: size * 0.62)
                     }
+                case "antigravity":
+                    AntigravityMark().fill(.white).frame(width: size * 0.6, height: size * 0.6)
                 case "terminal":
                     Text(">_").font(.system(size: T.k * size * 0.42, weight: .heavy, design: .monospaced)).foregroundStyle(.white)
                 case "action":
