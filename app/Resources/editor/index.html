@@ -74,7 +74,9 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .notice { color: var(--text3); padding: 40px; text-align: center; }
 .notice.small { padding: 10px 14px; text-align: left; font-size: 12px; }
 
-.markdown { height: 100%; overflow: auto; padding: 22px 34px 60px; font-size: 14px; line-height: 1.65; max-width: 920px; }
+/* The scroll area fills the pane (the wheel works anywhere, nothing reads as cut off); the text keeps a
+   920px column, centered once the pane is wider than that. */
+.markdown { height: 100%; overflow: auto; padding: 22px max(34px, calc((100% - 852px) / 2)) 60px; font-size: 14px; line-height: 1.65; }
 .markdown h1, .markdown h2 { border-bottom: 1px solid var(--border); padding-bottom: .3em; }
 .markdown h1 { font-size: 1.8em; } .markdown h2 { font-size: 1.4em; } .markdown h3 { font-size: 1.15em; }
 .markdown a { color: var(--blue); text-decoration: none; } .markdown a:hover { text-decoration: underline; }
