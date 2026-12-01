@@ -87,6 +87,12 @@ pub struct Profile {
     /// Claude: inject Octomux's status line (usage limits). Off = hooks only, the user's status line untouched.
     #[serde(default = "yes")]
     pub statusline: bool,
+    /// The look that tells two profiles of one agent apart (Settings → Agents): the icon drawn in this color
+    /// (`#RRGGBB`; empty = the agent's own), and up to two letters on its corner (empty = none).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub badge: String,
 }
 
 fn yes() -> bool {

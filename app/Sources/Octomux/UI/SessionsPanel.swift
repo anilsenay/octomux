@@ -134,7 +134,7 @@ struct SessionHistoryRow: View {
         let profile = model.profile(s.profileId)
         let canResume = profile != nil && s.agentSessionId != nil
         HStack(spacing: 9) {
-            AgentIcon(icon: profile?.icon ?? "claude", size: 13).frame(width: 16).opacity(live == nil ? 0.75 : 1)
+            AgentIcon(icon: profile?.iconSpec ?? "claude", size: 13).frame(width: 16).opacity(live == nil ? 0.75 : 1)
             VStack(alignment: .leading, spacing: 1) {
                 Text((live ?? s).displayTitle).font(.system(size: T.k * 13, weight: .medium))
                     .foregroundStyle(live == nil ? T.text2 : T.text).lineLimit(1)

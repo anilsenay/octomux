@@ -2053,6 +2053,7 @@ impl Daemon {
                 if prof.name.is_empty() {
                     prof.name = prof.command.clone();
                 }
+                prof.badge = prof.badge.trim().chars().take(2).collect();
                 let mut st = self.state.lock().unwrap();
                 st.profiles.retain(|x| x.id != prof.id);
                 st.profiles.push(prof.clone());

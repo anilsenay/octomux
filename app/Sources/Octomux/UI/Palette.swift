@@ -38,7 +38,7 @@ enum PaletteSource {
         }
         for p in model.enabledProfiles {
             out.append(PaletteItem(id: "n:" + p.id, title: "New \(p.name)", subtitle: model.currentProject?.name ?? "", kind: "Agent",
-                                   icon: AnyView(AgentIcon(icon: p.icon, size: 12).frame(width: 18))) { model.newSession(profileId: p.id) })
+                                   icon: AnyView(AgentIcon(icon: p.iconSpec, size: 12).frame(width: 18))) { model.newSession(profileId: p.id) })
         }
         if model.currentWorkPath != nil {
             out.append(PaletteItem(id: "pr:create", title: "Create Pull Request", subtitle: model.currentProject?.name ?? "", kind: "Command", icon: sym("arrow.triangle.pull")) {

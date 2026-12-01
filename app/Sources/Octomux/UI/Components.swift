@@ -181,11 +181,16 @@ struct PaneStackFan: View {
 
 /// One pane's tile: a rounded square in the agent's color with its mark in white.
 struct PaneTile: View {
-    let icon: String
+    let spec: String
     let size: CGFloat
     @Environment(\.colorScheme) private var scheme
 
+    init(icon: String, size: CGFloat) { (spec, self.size) = (icon, size) }
+
+    private var icon: String { IconSpec(spec).base }
+
     private var fill: AnyShapeStyle {
+        if let c = IconSpec(spec).iconColor { return AnyShapeStyle(c) }
         switch icon {
         case "claude": return AnyShapeStyle(Color(hex: "#D97757"))
         case "codex": return AnyShapeStyle(Color(hex: scheme == .dark ? "#3A3A40" : "#1F1F23"))
@@ -222,6 +227,13 @@ struct PaneTile: View {
             .overlay(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous).stroke(Color.black.opacity(scheme == .dark ? 0.35 : 0.12), lineWidth: 0.75))
             .frame(width: size, height: size)
             .shadow(color: .black.opacity(0.18), radius: 0.8, x: 0.5, y: 0.5)
+            .overlay(alignment: .bottomTrailing) {
+                let s = IconSpec(spec)
+                if !s.badge.isEmpty {
+                    IconBadge(text: s.badge, color: s.badgeColor, size: size * 0.8)
+                        .offset(x: size * 0.3, y: size * 0.26)
+                }
+            }
     }
 }
 
@@ -231,31 +243,78 @@ func paneStackItems(_ ids: [String], front: String?, model: AppModel) -> [PaneSt
     return ordered.compactMap { id in model.session(id).map { PaneStackIcon.Item(id: id, icon: iconName(for: $0, model: model)) } }
 }
 
+/// An icon name as `AgentIcon` and `PaneTile` take it: "claude", or "claude|#5B9CF5|W" for a profile with its own
+/// color and corner letters (`Profile.iconSpec`). With letters, the color is the letters' and the icon keeps its
+/// own; without, the icon is drawn in it.
+struct IconSpec {
+    let base: String
+    let color: Color?
+    let badge: String
+
+    init(_ spec: String) {
+        let p = spec.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        base = p[0]
+        color = p.count > 1 && !p[1].isEmpty ? Color(hex: p[1]) : nil
+        badge = p.count > 2 ? p[2] : ""
+    }
+
+    /// The icon's own color replaced, when there are no letters to carry it.
+    var iconColor: Color? { badge.isEmpty ? color : nil }
+    var badgeColor: Color { color ?? Color(hex: "#6E6E78") }
+}
+
+/// A profile's corner letters, ringed in the background color so they read apart from the icon under them.
+struct IconBadge: View {
+    let text: String
+    let color: Color
+    let size: CGFloat
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: max(5.5, size * 0.44), weight: .heavy))
+            .foregroundStyle(.white).lineLimit(1).fixedSize()
+            .padding(.horizontal, max(1, size * 0.08)).padding(.vertical, 0.25)
+            .background(RoundedRectangle(cornerRadius: max(2, size * 0.16), style: .continuous).fill(color))
+            .background(RoundedRectangle(cornerRadius: max(3, size * 0.22), style: .continuous).fill(T.frame).padding(-1.1))
+    }
+}
+
 struct AgentIcon: View {
     let icon: String
     var size: CGFloat = 12
 
     var body: some View {
+        let s = IconSpec(icon)
+        glyph(s.base, s.iconColor)
+            .overlay(alignment: .bottomTrailing) {
+                if !s.badge.isEmpty {
+                    IconBadge(text: s.badge, color: s.badgeColor, size: size)
+                        .offset(x: size * 0.42, y: size * 0.34)
+                }
+            }
+    }
+
+    @ViewBuilder private func glyph(_ icon: String, _ tint: Color?) -> some View {
         switch icon {
         case "claude":
-            brand("claude", AnyShapeStyle(Color(hex: "#D97757")))
+            brand("claude", AnyShapeStyle(tint ?? Color(hex: "#D97757")))
         case "codex":
-            brand("codex", AnyShapeStyle(T.text))
+            brand("codex", tint.map(AnyShapeStyle.init) ?? AnyShapeStyle(T.text))
         case "gemini":
-            brand("gemini", AnyShapeStyle(LinearGradient(colors: [Color(hex: "#4796E3"), Color(hex: "#9177C7"), Color(hex: "#CA6673")],
+            brand("gemini", tint.map(AnyShapeStyle.init) ?? AnyShapeStyle(LinearGradient(colors: [Color(hex: "#4796E3"), Color(hex: "#9177C7"), Color(hex: "#CA6673")],
                                                          startPoint: .topLeading, endPoint: .bottomTrailing)))
         case "antigravity":
             // No brand mark to use: a plain arch in Google's colors.
-            AntigravityMark().fill(LinearGradient(colors: [Color(hex: "#4285F4"), Color(hex: "#34A853"), Color(hex: "#FBBC04"), Color(hex: "#EA4335")],
-                                                  startPoint: .bottomLeading, endPoint: .bottomTrailing))
+            AntigravityMark().fill(tint.map(AnyShapeStyle.init) ?? AnyShapeStyle(LinearGradient(colors: [Color(hex: "#4285F4"), Color(hex: "#34A853"), Color(hex: "#FBBC04"), Color(hex: "#EA4335")],
+                                                  startPoint: .bottomLeading, endPoint: .bottomTrailing)))
                 .frame(width: size, height: size * 0.9)
         case "terminal":
-            Image(systemName: "apple.terminal").font(.system(size: T.k * size * 0.92, weight: .regular)).foregroundStyle(T.text2)
+            Image(systemName: "apple.terminal").font(.system(size: T.k * size * 0.92, weight: .regular)).foregroundStyle(tint ?? T.text2)
                 .frame(width: size + 2, height: size)
         case "action":
-            Image(systemName: "play.fill").font(.system(size: T.k * size - 2)).foregroundStyle(T.text3)
+            Image(systemName: "play.fill").font(.system(size: T.k * size - 2)).foregroundStyle(tint ?? T.text3)
         default:
-            Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: T.k * size - 1)).foregroundStyle(T.text3)
+            Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: T.k * size - 1)).foregroundStyle(tint ?? T.text3)
         }
     }
 
@@ -281,7 +340,7 @@ func iconName(for session: Session, model: AppModel) -> String {
         case nil: return "terminal"
         }
     case .action: return "action"
-    case .agent: return model.profile(session.profileId)?.icon ?? "agent"
+    case .agent: return model.profile(session.profileId)?.iconSpec ?? "agent"
     }
 }
 

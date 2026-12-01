@@ -857,7 +857,7 @@ struct ProjectQuickActions: View {
                 .buttonStyle(IconButtonStyle()).help("New Terminal")
             ForEach(model.profileGroups(forProject: project.id, pinnedOnly: true), id: \.first!.id) { group in
                 if group.count == 1, let p = group.first {
-                    Button { model.newSession(profileId: p.id, projectId: project.id) } label: { AgentIcon(icon: p.icon, size: 11) }
+                    Button { model.newSession(profileId: p.id, projectId: project.id) } label: { AgentIcon(icon: p.iconSpec, size: 11) }
                         .buttonStyle(IconButtonStyle()).help("New \(p.name)")
                 } else {
                     Menu {
@@ -963,7 +963,7 @@ struct EmptyStateView: View {
                 HStack(spacing: 8) {
                     ForEach(model.enabledProfiles.prefix(4)) { prof in
                         Button { model.newSession(profileId: prof.id) } label: {
-                            HStack(spacing: 7) { AgentIcon(icon: prof.icon, size: 12); Text(prof.name) }
+                            HStack(spacing: 7) { AgentIcon(icon: prof.iconSpec, size: 12); Text(prof.name) }
                         }
                         .buttonStyle(SecondaryButtonStyle())
                     }
@@ -1081,7 +1081,7 @@ struct UsageStatus: View {
                 HStack(spacing: 12) {
                     ForEach(shown, id: \.0.id) { prof, readings in
                         HStack(spacing: 5) {
-                            AgentIcon(icon: prof.icon, size: 10)
+                            AgentIcon(icon: prof.iconSpec, size: 10)
                             ForEach(compact ? Array(UsageReading.shown(readings, windows).prefix(1)) : UsageReading.shown(readings, windows)) { r in
                                 if !compact { Text(r.shortName).foregroundStyle(T.text3) }
                                 UsageRing(used: r.effectivePercent, left: showsLeft, primary: r.window == "five_hour").frame(width: 12, height: 12)
@@ -1180,7 +1180,7 @@ struct UsagePopover: View {
             ForEach(profiles) { p in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 7) {
-                        AgentIcon(icon: p.icon, size: 12)
+                        AgentIcon(icon: p.iconSpec, size: 12)
                         Text(p.name).font(.system(size: T.k * 13, weight: .semibold)).foregroundStyle(T.text)
                         Spacer()
                         Toggle("Always show", isOn: Binding(get: { model.usageAlwaysShown(p.id) }, set: { model.setUsageAlwaysShown(p.id, $0) }))

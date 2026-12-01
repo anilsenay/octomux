@@ -781,6 +781,8 @@ pub fn default_profiles() -> Vec<Profile> {
             pinned: kind == AgentKind::Claude,
             sort: out_len_hint(kind),
             statusline: true,
+            color: String::new(),
+            badge: String::new(),
         });
     };
     add("Claude", "claude", AgentKind::Claude, "claude");

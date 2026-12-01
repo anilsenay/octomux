@@ -185,7 +185,7 @@ struct ChatView: View {
                               return !refs.isEmpty
                           }, completion: completion)
             HStack(spacing: 6) {
-                if let p { AgentIcon(icon: p.icon, size: 11) }
+                if let p { AgentIcon(icon: p.iconSpec, size: 11) }
                 Text(p?.name ?? "Agent").font(.system(size: T.k * 12, weight: .medium)).foregroundStyle(T.text2)
                 modelChip(s, kind: p?.kind)
                 if let b = s.flatMap({ GitInfo.shared.branch(for: $0.worktree ?? model.project($0.projectId)?.path ?? $0.cwd) }) {

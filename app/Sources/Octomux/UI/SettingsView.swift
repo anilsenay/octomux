@@ -875,7 +875,7 @@ struct AgentsSettings: View {
         }) {
             ForEach(model.state.profiles.filter { model.owner[$0.id] == nil }.sorted { $0.sort < $1.sort }) { p in
                 HStack(spacing: 12) {
-                    AgentIcon(icon: p.icon, size: 15).frame(width: 22)
+                    AgentIcon(icon: p.iconSpec, size: 15).frame(width: 22)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(p.name).font(.system(size: T.k * 13, weight: .medium))
                         Text(([p.command] + p.args).joined(separator: " ") + (p.env.isEmpty ? "" : "  ·  " + p.env.map { "\($0)=\($1)" }.joined(separator: " ")))
@@ -1063,6 +1063,7 @@ struct ProfileEditor: View {
                 Picker("Icon", selection: $profile.icon) {
                     ForEach(["claude", "codex", "antigravity", "gemini", "terminal", "agent"], id: \.self) { i in Text(i).tag(i) }
                 }
+                ProfileLookFields(profile: $profile)
                 TextField("Command", text: $profile.command).font(.system(.body, design: .monospaced))
                     .onSubmit(check)
                 if !resolved.isEmpty { Text(resolved).font(.caption).foregroundStyle(T.text2) }
@@ -1170,6 +1171,7 @@ struct ProfileEditor: View {
             "args": ShellWords.split(argsText), "env": env, "via_login_shell": profile.viaLoginShell,
             "resume_template": profile.resumeTemplate, "enabled": profile.enabled, "pinned": profile.pinned,
             "statusline": profile.statusline,
+            "color": profile.color, "badge": profile.badge.trimmingCharacters(in: .whitespaces),
         ]
         if profile.id.isEmpty {
             model.client.call("profile.create", params, completion: model.report)
@@ -1949,4 +1951,50 @@ struct WorkspaceRowDrop: DropDelegate {
         return true
     }
     func validateDrop(info: DropInfo) -> Bool { dragging != nil }
+}
+
+/// Profile editor: the color and corner letters that tell two profiles of one agent apart ("claude" and
+/// "claude-work"), with the icon as it will look. Both optional; with neither the icon is the agent's own.
+struct ProfileLookFields: View {
+    @Binding var profile: Profile
+
+    static let colors: [(name: String, hex: String)] = [
+        ("Blue", "#5B9CF5"), ("Green", "#4CB782"), ("Purple", "#B48CF2"), ("Teal", "#3FB8C9"), ("Pink", "#E86A9A"), ("Yellow", "#E2B53E"),
+    ]
+
+    var body: some View {
+        LabeledContent("Color") {
+            HStack(spacing: 7) {
+                swatch(hex: "", help: "The agent's own color")
+                ForEach(Self.colors, id: \.hex) { c in swatch(hex: c.hex, help: c.name) }
+            }
+        }
+        LabeledContent("Corner letters") {
+            HStack(spacing: 10) {
+                TextField("", text: Binding(get: { profile.badge }, set: { profile.badge = String($0.trimmingCharacters(in: .whitespaces).prefix(2)) }),
+                          prompt: Text("none"))
+                    .frame(width: 60)
+                AgentIcon(icon: profile.iconSpec, size: 16).padding(.trailing, 6)
+                PaneTile(icon: profile.iconSpec, size: 17)
+            }
+        }
+        Text(profile.badge.trimmingCharacters(in: .whitespaces).isEmpty
+             ? "Tells two profiles of one agent apart in the sidebar, tabs and lists. Up to two letters on the icon's corner, e.g. W."
+             : "With letters, the color goes on the letters and the icon keeps its own.")
+            .font(.caption).foregroundStyle(T.text2)
+    }
+
+    private func swatch(hex: String, help: String) -> some View {
+        let on = profile.color == hex
+        return Button { profile.color = hex } label: {
+            Circle()
+                .fill(hex.isEmpty ? AnyShapeStyle(AngularGradient(colors: [Color(hex: "#D97757"), Color(hex: "#5B9CF5"), Color(hex: "#4CB782"), Color(hex: "#B48CF2"), Color(hex: "#D97757")], center: .center))
+                                  : AnyShapeStyle(Color(hex: hex)))
+                .frame(width: 16, height: 16)
+                .overlay(Circle().stroke(Color.black.opacity(0.2), lineWidth: 0.5))
+                .padding(2.5)
+                .overlay(Circle().stroke(on ? T.text : .clear, lineWidth: 1.5))
+        }
+        .buttonStyle(.plain).help(help)
+    }
 }

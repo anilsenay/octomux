@@ -116,7 +116,7 @@ struct QuickComposerView: View {
         let profile = profiles.first { $0.id == state.profileId }
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                AgentIcon(icon: profile?.icon ?? "claude", size: 18)
+                AgentIcon(icon: profile?.iconSpec ?? "claude", size: 18)
                 TextField("Ask \(profile?.name ?? "an agent") to…", text: $state.text, axis: .vertical)
                     .textFieldStyle(.plain).font(.system(size: T.k * 17)).lineLimit(1...8)
                     .focused($focused)

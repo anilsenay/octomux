@@ -144,7 +144,7 @@ struct ModelEffortPicker: View {
         VStack(alignment: .leading, spacing: 1) {
             header("Provider")
             ForEach(Array(profiles.enumerated()), id: \.element.id) { i, p in
-                OptionRow(number: i + 1, title: p.name, checked: p.id == selected?.id, icon: p.icon) { pickProfile(p) }
+                OptionRow(number: i + 1, title: p.name, checked: p.id == selected?.id, icon: p.iconSpec) { pickProfile(p) }
             }
             if let workspace, selected != nil {
                 Button(action: makeDefault) {

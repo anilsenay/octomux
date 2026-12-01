@@ -245,7 +245,7 @@ struct NewChatView: View {
         let effort = options.effort.map(ChatLaunchOptions.label)
         return Button { pickingModel.toggle() } label: {
             HStack(spacing: 5) {
-                if let profile { AgentIcon(icon: profile.icon, size: 11) }
+                if let profile { AgentIcon(icon: profile.iconSpec, size: 11) }
                 Text(flags && options.model != nil ? options.modelTitle(kind) : (profile?.name ?? "No agent"))
                     .font(.system(size: T.k * 12, weight: .medium)).foregroundStyle(T.text)
                 if flags, let effort { Text(effort).font(.system(size: T.k * 12)).foregroundStyle(T.text3) }

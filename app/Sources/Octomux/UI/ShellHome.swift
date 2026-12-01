@@ -43,7 +43,7 @@ struct HomeComposer: View {
                     ForEach(profiles) { p in Button(p.name) { profileId = p.id } }
                 } label: {
                     HStack(spacing: 5) {
-                        if let p = profile { AgentIcon(icon: p.icon, size: 11) }
+                        if let p = profile { AgentIcon(icon: p.iconSpec, size: 11) }
                         Text(profile?.name ?? "No agent").font(.system(size: T.k * 12))
                         Image(systemName: "chevron.down").font(.system(size: T.k * 8, weight: .bold)).foregroundStyle(T.text3)
                     }

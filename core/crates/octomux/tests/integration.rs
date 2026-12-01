@@ -912,6 +912,19 @@ fn codex_rollout_lookup_and_offset_reads() {
 }
 
 #[test]
+fn profile_keeps_its_color_and_badge() {
+    let e = Env::new();
+    let prof = e.call("profile.create", json!({ "name": "claude-work", "kind": "claude", "command": "claude", "color": "#5B9CF5", "badge": " wrk " }));
+    assert_eq!(prof["color"], "#5B9CF5");
+    assert_eq!(prof["badge"], "wr", "trimmed, at most two letters");
+    let id = prof["id"].as_str().unwrap();
+    let up = e.call("profile.update", json!({ "id": id, "name": "claude-work 2" }));
+    assert_eq!(up["color"], "#5B9CF5", "an update without them keeps them");
+    let cleared = e.call("profile.update", json!({ "id": id, "color": "", "badge": "" }));
+    assert!(cleared.get("color").is_none() && cleared.get("badge").is_none(), "{cleared}");
+}
+
+#[test]
 fn profile_without_statusline_gets_hooks_only_settings() {
     let e = Env::new();
     let p = e.project();

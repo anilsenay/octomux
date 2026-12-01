@@ -55,9 +55,16 @@ struct Profile: Codable, Identifiable, Equatable {
     var pinned: Bool
     var sort: Int
     var statusline: Bool = true
+    /// Tells two profiles of one agent apart: the icon in this color (`#RRGGBB`, empty = the agent's own) and up
+    /// to two letters on its corner (which then carry the color instead).
+    var color = ""
+    var badge = ""
+
+    /// The icon name `AgentIcon` / `PaneTile` draw, with this profile's color and letters (see `IconSpec`).
+    var iconSpec: String { color.isEmpty && badge.isEmpty ? icon : "\(icon)|\(color)|\(badge)" }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, icon, kind, command, args, env, enabled, pinned, sort, statusline
+        case id, name, icon, kind, command, args, env, enabled, pinned, sort, statusline, color, badge
         case viaLoginShell = "via_login_shell"
         case resumeTemplate = "resume_template"
     }
@@ -83,6 +90,8 @@ struct Profile: Codable, Identifiable, Equatable {
         pinned = try c.decode(Bool.self, forKey: .pinned)
         sort = try c.decode(Int.self, forKey: .sort)
         statusline = try c.decodeIfPresent(Bool.self, forKey: .statusline) ?? true
+        color = try c.decodeIfPresent(String.self, forKey: .color) ?? ""
+        badge = try c.decodeIfPresent(String.self, forKey: .badge) ?? ""
     }
 }
 
