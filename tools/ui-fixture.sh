@@ -45,9 +45,11 @@ j settings.set "{\"scope\":\"project:$p1\",\"key\":\"actions\",\"value\":[{\"nam
 # Fake usage readings through the real statusline path.
 sid_of() { j state.get | python3 -c "import sys,json; print([s['id'] for s in json.load(sys.stdin)['sessions'] if s.get('custom_title')=='$1'][0])"; }
 now=$(date +%s)
-feed() { printf '{"model":{"display_name":"Opus"},"rate_limits":{"five_hour":{"used_percentage":%s,"resets_at":%s},"seven_day":{"used_percentage":%s,"resets_at":%s}}}' "$2" $((now+8040)) "$3" $((now+302400)) \
+# $4: how full its context is (percent of a 200k window), for the chat's context ring.
+feed() { ctx=${4:+'"context_window":{"context_window_size":200000,"used_percentage":'$4'},'}
+  printf '{"model":{"display_name":"Opus"},%s"rate_limits":{"five_hour":{"used_percentage":%s,"resets_at":%s},"seven_day":{"used_percentage":%s,"resets_at":%s}}}' "$ctx" "$2" $((now+8040)) "$3" $((now+302400)) \
   | OCTOMUX_SESSION_ID=$(sid_of "$1") CLAUDE_CONFIG_DIR=/nonexistent "$CLI" statusline >/dev/null; }
-feed "Refactor holder snapshot" 42 18
+feed "Refactor holder snapshot" 42 18 31
 feed "Review PR #42" 76 31
 j settings.set "{\"scope\":\"global\",\"key\":\"usage.always_show\",\"value\":[\"$work\"]}" >/dev/null
 echo "export OCTOMUX_HOME=$OCTOMUX_HOME"

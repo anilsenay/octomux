@@ -1556,6 +1556,13 @@ impl PhoneConn {
                 let id = req("id")?;
                 d.dispatch("session.rename", &json!({ "id": id, "title": s("title").unwrap_or_default() }))
             }
+            // How full the agent's context is, as Claude's status line last reported it (`run/<id>.context`, the Mac
+            // chat's ring); null when it hasn't (Codex, before the first reply): the phone reads the transcript then.
+            "session.context" => {
+                let id = req("id")?;
+                d.session_copy(&id)?;
+                Ok(json!({ "context": context_reading(&d.paths.run_dir().join(format!("{id}.context"))) }))
+            }
             // The `/` list of the composer: the agent's commands, skills and saved prompts.
             "session.commands" => {
                 let id = req("id")?;
@@ -1888,8 +1895,49 @@ fn create_worktree(project: &str, branch: &str) -> Result<String> {
     Ok(path_s)
 }
 
+/// `{percent, used, size, model}` from the status line's saved `context_window` (input tokens only, as Claude's own
+/// percentage), as the Mac's `ContextReading`.
+fn context_reading(path: &Path) -> Value {
+    let Some(o) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Value::Null };
+    let c = &o["context_window"];
+    let int = |v: &Value| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)).unwrap_or(0);
+    let size = int(&c["context_window_size"]);
+    let cur = &c["current_usage"];
+    let mut used = int(&cur["input_tokens"]) + int(&cur["cache_creation_input_tokens"]) + int(&cur["cache_read_input_tokens"]);
+    let mut pct = c["used_percentage"].as_f64();
+    if pct.is_none() && used > 0 && size > 0 {
+        pct = Some(used as f64 / size as f64 * 100.0);
+    }
+    if used == 0 && size > 0 {
+        if let Some(p) = pct {
+            used = (size as f64 * p / 100.0) as u64;
+        }
+    }
+    if pct.is_none() && used == 0 {
+        return Value::Null;
+    }
+    let model = o["model"].as_str().map(String::from).or_else(|| o["model"]["display_name"].as_str().map(String::from));
+    json!({ "percent": pct, "used": (used > 0).then_some(used), "size": (size > 0).then_some(size), "model": model })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn context_reading_as_the_mac() {
+        let d = std::env::temp_dir().join(format!("octomux-ctx-{}", std::process::id()));
+        std::fs::write(&d, r#"{"context_window":{"context_window_size":200000,"current_usage":{"input_tokens":10,"cache_creation_input_tokens":2000,"cache_read_input_tokens":60000,"output_tokens":500}},"model":"Opus 5.5"}"#).unwrap();
+        let r = super::context_reading(&d);
+        assert_eq!((r["used"].as_u64(), r["size"].as_u64(), r["model"].as_str()), (Some(62010), Some(200000), Some("Opus 5.5")));
+        assert!((r["percent"].as_f64().unwrap() - 31.005).abs() < 0.01);
+        std::fs::write(&d, r#"{"context_window":{"context_window_size":1000000,"used_percentage":12},"model":{"display_name":"Sonnet"}}"#).unwrap();
+        let r = super::context_reading(&d);
+        assert_eq!((r["used"].as_u64(), r["percent"].as_f64(), r["model"].as_str()), (Some(120000), Some(12.0), Some("Sonnet")));
+        std::fs::write(&d, r#"{"context_window":{}}"#).unwrap();
+        assert!(super::context_reading(&d).is_null());
+        assert!(super::context_reading(&d.with_extension("gone")).is_null());
+        let _ = std::fs::remove_file(&d);
+    }
+
     use super::*;
 
     #[test]
