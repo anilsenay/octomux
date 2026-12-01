@@ -58,16 +58,51 @@ const CODEX: &[(&str, &str, bool)] = &[
     ("mention", "Mention a file", true),
 ];
 
-/// The agent's config folder: the profile's `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, else the default.
+/// agy's (Antigravity CLI 1.5) own commands, as its `/` menu lists them; its built-in skills that read as commands
+/// (/plan, /goal…) with them.
+const ANTIGRAVITY: &[(&str, &str, bool)] = &[
+    ("compact", "Summarize the conversation to free context", false),
+    ("clear", "Start a new conversation", false),
+    ("plan", "Plan carefully before executing a task", false),
+    ("goal", "Run until the goal is completely finished", false),
+    ("btw", "Ask a side question without interrupting the task", false),
+    ("grill-me", "Interview me to align on a plan", false),
+    ("schedule", "Run an instruction on a schedule or a timer", false),
+    ("browser", "A browser agent for web tasks", false),
+    ("teamwork", "A team of agents for a large project", false),
+    ("swarm", "Several agents in parallel on one task", false),
+    ("learn", "Capture reusable skills or rules", false),
+    ("rename", "Rename the conversation", false),
+    ("context", "Show what fills the context", true),
+    ("diff", "Uncommitted changes and per-turn diffs", true),
+    ("model", "Switch the model", true),
+    ("effort", "Set the reasoning effort", true),
+    ("usage", "Model quota usage", true),
+    ("resume", "Open an earlier conversation", true),
+    ("rewind", "Go back to an earlier message", true),
+    ("fork", "Branch the conversation here", true),
+    ("permissions", "Allow or deny tools", true),
+    ("mcp", "MCP servers", true),
+    ("skills", "Available skills", true),
+    ("agents", "Custom agents", true),
+    ("tasks", "Background tasks", true),
+    ("hooks", "Hooks", true),
+    ("config", "Settings", true),
+    ("add-dir", "Add a directory to the workspace", true),
+    ("help", "All commands", true),
+];
+
+/// The agent's config folder: the profile's `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, else the default (agy's is fixed).
 pub fn config_dir(kind: AgentKind, env: &BTreeMap<String, String>, home: &Path) -> PathBuf {
     let expand = |s: &str| if let Some(rest) = s.strip_prefix("~/") { home.join(rest) } else { PathBuf::from(s) };
     match kind {
         AgentKind::Codex => env.get("CODEX_HOME").map(|s| expand(s)).unwrap_or_else(|| home.join(".codex")),
+        AgentKind::Antigravity => home.join(".gemini/antigravity-cli"),
         _ => env.get("CLAUDE_CONFIG_DIR").map(|s| expand(s)).unwrap_or_else(|| home.join(".claude")),
     }
 }
 
-pub fn list(kind: AgentKind, config: &Path, project: Option<&Path>) -> Vec<Command> {
+pub fn list(kind: AgentKind, config: &Path, home: &Path, project: Option<&Path>) -> Vec<Command> {
     let mut out = match kind {
         AgentKind::Codex => {
             let mut v = builtin(CODEX);
@@ -93,7 +128,20 @@ pub fn list(kind: AgentKind, config: &Path, project: Option<&Path>) -> Vec<Comma
             v.extend(plugins(config));
             v
         }
-        // Antigravity and other agents: not known yet.
+        // agy: its own skills, the ones shared with other agents (`~/.agents`), Claude's, and the project's.
+        AgentKind::Antigravity => {
+            let mut v = builtin(ANTIGRAVITY);
+            let mut dirs = vec![config.join("skills"), home.join(".agents/skills"), home.join(".claude/skills")];
+            if let Some(p) = project {
+                dirs.push(p.join(".agents/skills"));
+            }
+            for d in dirs {
+                for (name, detail) in skills(&d) {
+                    v.push(Command { name, detail, kind: "skill".into(), terminal: false });
+                }
+            }
+            v
+        }
         _ => Vec::new(),
     };
     // A later source wins over a built-in of the same name (a custom /review), keeping the first position.
@@ -138,7 +186,7 @@ fn skills(dir: &Path) -> Vec<(String, String)> {
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .filter_map(|e| {
             let f = e.path().join("SKILL.md");
-            f.exists().then(|| {
+            (f.exists() && !hidden(&f)).then(|| {
                 let (name, detail) = describe(&f);
                 (name.unwrap_or_else(|| e.file_name().to_string_lossy().into_owned()), detail)
             })
@@ -170,6 +218,14 @@ fn plugins(config: &Path) -> Vec<Command> {
         }
     }
     out
+}
+
+/// A skill that says it isn't a `/` command (agy's `disable-slash-command`, Claude's `user-invocable: false`).
+fn hidden(p: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = vec![0u8; 4096];
+    let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+    String::from_utf8_lossy(&buf[..n]).lines().map(str::trim).any(|l| l == "disable-slash-command: true" || l == "user-invocable: false")
 }
 
 /// Frontmatter `name` / `description` (first 4 KB), else the first line of text.
@@ -218,7 +274,7 @@ mod tests {
         std::fs::write(cfg.join("commands/git/sync.md"), "---\ndescription: Pull and push\n---\nbody").unwrap();
         std::fs::write(cfg.join("skills/twg/SKILL.md"), "---\nname: twg\ndescription: \"Atlassian context\"\n---\n").unwrap();
         std::fs::write(proj.join(".claude/commands/review.md"), "Our own review").unwrap();
-        let l = list(AgentKind::Claude, &cfg, Some(&proj));
+        let l = list(AgentKind::Claude, &cfg, &d, Some(&proj));
         let get = |n: &str| l.iter().find(|c| c.name == n).cloned().unwrap_or_else(|| panic!("{n} in {l:?}"));
         assert!(!get("compact").terminal);
         assert!(get("model").terminal, "a picker: in the terminal");
@@ -227,8 +283,32 @@ mod tests {
         assert_eq!((get("twg").detail.as_str(), get("twg").kind.as_str()), ("Atlassian context", "skill"));
         let review = l.iter().position(|c| c.name == "review").unwrap();
         assert_eq!((l[review].kind.as_str(), review), ("project", CLAUDE.iter().position(|c| c.0 == "review").unwrap()), "the project's own, in the built-in's place");
-        assert!(list(AgentKind::Antigravity, &cfg, None).is_empty());
-        assert!(list(AgentKind::Codex, &cfg, None).iter().any(|c| c.name == "approvals" && c.terminal));
+        assert!(list(AgentKind::Generic, &cfg, &d, None).is_empty());
+        assert!(list(AgentKind::Codex, &cfg, &d, None).iter().any(|c| c.name == "approvals" && c.terminal));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn antigravity_lists_its_commands_and_the_skills_it_reads() {
+        let home = std::env::temp_dir().join(format!("octomux-agy-cmds-{}", std::process::id()));
+        let cfg = config_dir(AgentKind::Antigravity, &BTreeMap::new(), &home);
+        assert_eq!(cfg, home.join(".gemini/antigravity-cli"));
+        let skill = |dir: PathBuf, front: &str| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("---\n{front}\n---\nbody")).unwrap();
+        };
+        skill(cfg.join("skills/runwork"), "name: runwork\ndescription: Team infrastructure");
+        skill(home.join(".agents/skills/xirp"), "name: xirp\ndescription: Sessions");
+        skill(home.join(".claude/skills/twg"), "name: twg\ndescription: Atlassian context");
+        skill(home.join(".agents/skills/pane"), "name: swarm_pane\ndescription: Internal\ndisable-slash-command: true");
+        let l = list(AgentKind::Antigravity, &cfg, &home, None);
+        let get = |n: &str| l.iter().find(|c| c.name == n);
+        assert!(get("compact").is_some_and(|c| !c.terminal && c.kind == "built-in"));
+        assert!(get("model").is_some_and(|c| c.terminal));
+        for n in ["runwork", "xirp", "twg"] {
+            assert_eq!(get(n).map(|c| c.kind.as_str()), Some("skill"), "{n} in {l:?}");
+        }
+        assert!(get("swarm_pane").is_none(), "not a / command");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

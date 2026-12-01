@@ -61,6 +61,31 @@ final class KitTests: XCTestCase {
         XCTAssertEqual(Array(p.items.suffix(3).map(\.text)), ["/context", "! git status", "Earlier: the user asked for…"])
         XCTAssertEqual(p.items[p.items.count - 2].result, "On branch main")
         XCTAssertEqual(p.items[p.items.count - 3].detail, "")
+        // Codex 0.172 (as it wrote it): the summary is encrypted, `message` empty; what it kept isn't said again.
+        let before = p.items.count
+        p.feed(line(["type": "compacted", "payload": ["message": "", "window_number": 1, "replacement_history": [
+            ["type": "message", "role": "user", "content": [["type": "input_text", "text": "Reply with just the word hello."]]],
+            ["type": "compaction", "id": "cmp_1", "encrypted_content": "gAAAA…"]]]]))
+        XCTAssertEqual(p.items.count, before + 1)
+        XCTAssertEqual(p.items.last.map { [$0.kind.rawValue, $0.text, $0.detail] }, ["compact", "", ""])
+    }
+
+    func testAntigravityCommandsAndCompaction() {
+        // As agy 1.5.21 wrote them: the command is the request, the summary a CHECKPOINT step.
+        let p = TranscriptParser()
+        let request = { (t: String) in "<USER_REQUEST>\n\(t)\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-02T01:52:52+03:00.\n</ADDITIONAL_METADATA>" }
+        p.feed(line(["step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": request("Reply with just the word hello.")]))
+        p.feed(line(["step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "hello", "model": "Gemini 4 Neon"]))
+        p.feed(line(["step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": request("/compact")]))
+        p.feed(line(["step_index": 3, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "input_tokens": 2990, "content":
+            "# Resuming from a compaction\n\nYou are continuing work…\n\n<summary>\n1. **Task Overview**\n   - Reply with hello.\n</summary>\n\n# Conversation Logs\n- …"]))
+        p.feed(line(["step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": request("/plan fix the build\nthen test it")]))
+        p.feed(line(["step_index": 5, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": request("/Users/me/a.txt what is this")]))
+        XCTAssertEqual(p.items.map(\.kind), [.user, .assistant, .command, .compact, .command, .user])
+        XCTAssertEqual([p.items[2].text, p.items[2].detail], ["/compact", ""])
+        XCTAssertEqual(p.items[3].text, "1. **Task Overview**\n   - Reply with hello.")
+        XCTAssertEqual([p.items[4].text, p.items[4].detail], ["/plan", "fix the build\nthen test it"])
+        XCTAssertEqual(p.items[5].text, "/Users/me/a.txt what is this", "a path isn't a command")
     }
 
     func testClaudesOwnLinesAreNotYours() {

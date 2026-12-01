@@ -499,8 +499,9 @@ impl Daemon {
             let project = st.projects.iter().find(|pr| pr.id == s.project_id).map(|pr| std::path::PathBuf::from(&pr.path));
             (kind, p.map(|p| p.env.clone()).unwrap_or_default(), project)
         };
-        let config = commands::config_dir(kind, &env, &util::home_dir());
-        Ok(commands::list(kind, &config, project.as_deref()))
+        let home = util::home_dir();
+        let config = commands::config_dir(kind, &env, &home);
+        Ok(commands::list(kind, &config, &home, project.as_deref()))
     }
 
     /// Types `text` into a session and presses Enter, the way the app sends a message: as a paste when the

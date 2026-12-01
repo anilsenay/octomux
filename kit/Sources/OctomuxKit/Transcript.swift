@@ -200,7 +200,16 @@ public final class TranscriptParser {
         case "USER_INPUT":
             guard (o["source"] as? String) == "USER_EXPLICIT" else { return }
             let text = Self.between(content, "<USER_REQUEST>", "</USER_REQUEST>") ?? content
-            appendUser(text, &out)
+            // agy writes a `/` command as the request itself ("/compact", "/plan fix the build").
+            if let c = Self.slashCommand(text) {
+                out.append(ChatItem(id: newId(), kind: .command, text: c.name, detail: c.args))
+            } else {
+                appendUser(text, &out)
+            }
+        case "CHECKPOINT":
+            // The conversation was summarized (/compact, or agy on its own): the summary it carries on with.
+            let summary = Self.between(content, "<summary>", "</summary>") ?? content
+            out.append(ChatItem(id: newId(), kind: .compact, text: summary.trimmingCharacters(in: .whitespacesAndNewlines)))
         case "PLANNER_RESPONSE":
             if let m = o["model"] as? String { ctx.model = m }
             let used = Self.int(o["input_tokens"]) + Self.int(o["cache_read_tokens"]) + Self.int(o["output_tokens"])
@@ -225,6 +234,14 @@ public final class TranscriptParser {
             out[i].failed = (o["status"] as? String).map { $0 != "DONE" } ?? false
         default: break
         }
+    }
+
+    /// "/compact keep the plan" → ("/compact", "keep the plan"): one line starting with a command name (not a path).
+    static func slashCommand(_ text: String) -> (name: String, args: String)? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.hasPrefix("/"), let first = t.split(maxSplits: 1, whereSeparator: \.isWhitespace).first,
+              first.count > 1, first.dropFirst().allSatisfy({ $0.isLetter || $0.isNumber || "-_:".contains($0) }) else { return nil }
+        return (String(first), String(t.dropFirst(first.count)).trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     /// agy writes each argument as JSON text (`"\"/tmp/a.txt\""`); read them back, with the keys the summary knows.
